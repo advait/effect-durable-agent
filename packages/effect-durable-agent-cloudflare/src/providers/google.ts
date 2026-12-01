@@ -10,8 +10,10 @@
  * keeps as an empty text part and replays as it came.
  */
 import * as Arr from "effect/Array";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -45,7 +47,7 @@ import {
   type GoogleToolConfig,
   type GoogleUsageMetadata,
 } from "./google-wire";
-import { makeEDAProviderHttpClient } from "./transport";
+import { makeEDAProviderHttpClient, parseRetryAfterHeader } from "./transport";
 
 // =============================================================================
 // Config
@@ -260,30 +262,31 @@ const mapHttpClientError = (
         }),
       );
     case "StatusCodeError":
-      return Effect.flatMap(
-        Effect.orElseSucceed(reason.response.text, () => ""),
-        (text) =>
-          Effect.fail(
-            AiError.make({
-              module: "EDAGoogleClient",
-              method,
-              reason: statusReason({
-                status: reason.response.status,
-                body: Option.getOrUndefined(
-                  Schema.decodeUnknownOption(Schema.fromJsonString(GoogleErrorBody))(text),
-                ),
-                http: {
-                  response: {
-                    status: reason.response.status,
-                    headers: { ...reason.response.headers },
-                  },
-                  body: text,
+      return Effect.gen(function* () {
+        const text = yield* Effect.orElseSucceed(reason.response.text, () => "");
+        const now = yield* Clock.currentTimeMillis;
+        return yield* Effect.fail(
+          AiError.make({
+            module: "EDAGoogleClient",
+            method,
+            reason: statusReason({
+              status: reason.response.status,
+              body: Option.getOrUndefined(
+                Schema.decodeUnknownOption(Schema.fromJsonString(GoogleErrorBody))(text),
+              ),
+              http: {
+                response: {
+                  status: reason.response.status,
+                  headers: { ...reason.response.headers },
                 },
-                request: reason.request,
-              }),
+                body: text,
+              },
+              request: reason.request,
+              retryAfter: parseRetryAfterHeader(reason.response.headers["retry-after"], now),
             }),
-          ),
-      );
+          }),
+        );
+      });
     case "DecodeError":
     case "EmptyBodyError":
       return Effect.fail(
@@ -298,23 +301,25 @@ const mapHttpClientError = (
   }
 };
 
-/** HTTP status to `AiError` reason, as the Anthropic adapter maps it. */
+/** HTTP status to `AiError` reason, preserving status, Google status type and response excerpt. */
 const statusReason = (params: {
   readonly status: number;
   readonly body: GoogleErrorBody | undefined;
   readonly http: typeof AiError.HttpContext.Type | undefined;
   readonly request: HttpClientRequest.HttpClientRequest;
+  readonly retryAfter?: Duration.Duration | undefined;
 }): AiError.AiErrorReason => {
   const { status, http } = params;
   const message = params.body?.error.message;
   const metadata = { google: { status: params.body?.error.status ?? null } };
+  const trimmedBody = http?.body?.trim();
   const description = AiError.buildErrorDescription({
     status,
     message,
     method: params.request.method,
     url: params.request.url,
     errorType: params.body?.error.status,
-    body: http?.body,
+    body: trimmedBody === "" ? undefined : trimmedBody,
   });
   const context = { metadata, ...(http === undefined ? {} : { http }) };
   switch (status) {
@@ -331,11 +336,14 @@ const statusReason = (params: {
         ...context,
       });
     case 429:
-      return new AiError.RateLimitError(context);
+      return new AiError.RateLimitError({
+        ...(params.retryAfter === undefined ? {} : { retryAfter: params.retryAfter }),
+        ...context,
+      });
     default:
       return status >= 500
-        ? new AiError.InternalProviderError({ description: message ?? "Server error", ...context })
-        : new AiError.UnknownError({ description: message, ...context });
+        ? new AiError.InternalProviderError({ description, ...context })
+        : new AiError.UnknownError({ description, ...context });
   }
 };
 

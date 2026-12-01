@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+Patch fix. No schema, checkpoint, protocol or public API change.
+
+- **Fix (cloudflare):** `makeEDAProviderHttpClient` now retries transient HTTP responses (`408`,
+  `429`, and `5xx` except `501` and `505`, including Cloudflare `524` gateway timeouts and
+  Anthropic `529`) alongside connection failures across all three providers (`openai`, `anthropic`,
+  `google`). Retries run on the Effect `Clock` with `500 ms` and `1,000 ms` backoff (two retries,
+  three attempts), honour `x-should-retry: false` and `Retry-After` up to 30 seconds (failing fast
+  when `Retry-After` exceeds the cap), cancel discarded non-final response bodies, emit one HTTP
+  span per attempt, and invoke `EDAProviderRequestOverride.onResponse` once on the final response.
+- **Fix (cloudflare):** `EDAGoogleClient` passes `AiError.buildErrorDescription` (HTTP status,
+  request method and URL, Google error status, and response body excerpt) to `InternalProviderError`
+  and `UnknownError` instead of collapsing non-JSON 5xx bodies such as Cloudflare `524` to
+  `"Server error"`, and parses `Retry-After` on `429` `RateLimitError`.
+
 ## 0.5.0
 
 Minor release. Gemini sessions: `effect-durable-agent-cloudflare/google` is a native Gemini API provider, and
