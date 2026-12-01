@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 Patch fix. No schema, checkpoint, protocol or public API change.
 
