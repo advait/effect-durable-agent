@@ -14,7 +14,19 @@ Patch fix. No schema, checkpoint, protocol or public API change.
 - **Fix (cloudflare):** `EDAGoogleClient` passes `AiError.buildErrorDescription` (HTTP status,
   request method and URL, Google error status, and response body excerpt) to `InternalProviderError`
   and `UnknownError` instead of collapsing non-JSON 5xx bodies such as Cloudflare `524` to
-  `"Server error"`, and parses `Retry-After` on `429` `RateLimitError`.
+  `"Server error"`, and parses `Retry-After` on `429` `RateLimitError`. `makeEDAOpenAiClientLayer`
+  and `makeEDAAnthropicClientLayer` wrap upstream client errors with `enrichProviderAiError` so
+  non-JSON 5xx responses keep their HTTP status and response excerpt too.
+- **Feature (core):** `InferenceRunner` classifies provider stream failures (`RateLimited`,
+  `Overloaded`, `ServerError`, `Transport`, `IdleTimeout`, `NonRetryable`), retries transient
+  pre-first-output failures (including OpenAI SSE `server_is_overloaded` events after
+  `response-metadata`) with an Effect `Schedule` (`1 s` exponential backoff with jitter, two
+  retries, honouring `Retry-After` up to 30 s), and enforces a 120 s per-chunk idle timeout via
+  `Stream.transformPull` + `Effect.timeoutOrElse` (configurable via `InferenceResilienceConfig`).
+  Exhausted or mid-stream failures persist typed `FailurePayload.code` (`provider.overloaded`,
+  `provider.rate_limited`, `provider.server_error`, `provider.transport`, `provider.idle_timeout`)
+  and `details.attempts`, and annotate `agent.inference` spans with `eda.inference.attempts` and
+  `eda.inference.failure_class`. No durable event schema or wire protocol change.
 
 ## 0.5.0
 

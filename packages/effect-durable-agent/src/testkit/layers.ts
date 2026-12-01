@@ -1,4 +1,5 @@
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -36,6 +37,10 @@ import type {
   EDAToolRegistryShape,
   ToolParamsSchema,
 } from "../services/tool-registry";
+import {
+  InferenceResilienceConfig,
+  defaultInferenceResiliencePolicy,
+} from "../services/inference-resilience";
 import { InferenceRunner } from "../services/inference-runner";
 import { ModelResolver } from "../services/model-resolver";
 import type { InferenceRunnerStreamPart } from "../services/inference-runner";
@@ -253,7 +258,18 @@ export const makeEdaTestLayer = (options: EdaTestLayerOptions) => {
   const Ids =
     options.ids === undefined ? IdGenerator.Sequential : IdGenerator.Deterministic(options.ids);
   const Session = SessionContext.Live(options.sessionId);
-  const TestClock = options.clock === "live" ? Layer.empty : FixedClock(options.nowMs ?? testNowMs);
+  const TestClock =
+    options.clock === "live"
+      ? Layer.empty
+      : Layer.merge(
+          FixedClock(options.nowMs ?? testNowMs),
+          // FixedClock.sleep resolves immediately, so disable idle timeouts under FixedClock.
+          Layer.succeed(InferenceResilienceConfig, {
+            ...defaultInferenceResiliencePolicy,
+            idleTimeout: Duration.infinity,
+            jitter: false,
+          }),
+        );
   const Factory = EventFactory.Live.pipe(Layer.provideMerge(Layer.mergeAll(Session, Ids)));
   const ReducerRegistry = EDAReducerRegistry.Live(options.reducers ?? []);
   const PromptProjector = options.promptProjectorLayer ?? EDAPromptProjector.Default;

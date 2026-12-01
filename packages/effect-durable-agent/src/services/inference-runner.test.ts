@@ -1,8 +1,12 @@
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as AiError from "effect/ai/AiError";
 import * as Response from "effect/ai/Response";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -17,6 +21,11 @@ import {
 import { ProviderPartId, UnixEpochMillis } from "../types/events";
 import { EDASessionStore } from "./session-store";
 import { LiveEventBus } from "./live-event-bus";
+import {
+  InferenceResilienceConfig,
+  defaultInferenceResiliencePolicy,
+  type InferenceResiliencePolicy,
+} from "./inference-resilience";
 import { InferenceRunner, type InferenceRunnerStreamPart } from "./inference-runner";
 import { SessionState } from "./session-state";
 import { makeEdaTestLayer, testNowMs } from "../testkit/layers";
@@ -891,6 +900,386 @@ describe("InferenceRunner", () => {
           runId: RunId.make(RUN_ID),
           turnId: TurnId.make(TURN_ID),
           inferenceId: InferenceId.make(INFERENCE_ID),
+        },
+      },
+    });
+  });
+});
+
+describe("InferenceRunner resilience", () => {
+  const makeResilientTestLayer = (
+    parts: ReadonlyArray<Stream.Stream<InferenceRunnerStreamPart, unknown>>,
+    policy: Partial<InferenceResiliencePolicy> = {},
+    onAttempt?: (index: number) => void,
+  ) =>
+    Layer.mergeAll(
+      makeEdaTestLayer({
+        sessionId: SessionId.make(SESSION_ID),
+        parts,
+        toolSchemas: new Map([["noop", EmptyParams]]),
+        clock: "live",
+        onStreamText: ({ index }) => onAttempt?.(index),
+      }),
+      TestClock.layer(),
+      Layer.succeed(InferenceResilienceConfig, {
+        ...defaultInferenceResiliencePolicy,
+        jitter: false,
+        ...policy,
+      }),
+    );
+
+  it("retries pre-first-output OpenAI SSE server_is_overloaded errors (even after response-metadata) and commits one InferenceCompleted", async () => {
+    const attempts: Array<number> = [];
+    const overload = () =>
+      Stream.make(
+        Response.makePart("response-metadata", {
+          id: "resp_1",
+          modelId: "gpt-6.1-sol",
+          timestamp: undefined,
+        }),
+        Response.makePart("error", {
+          error: {
+            code: "server_is_overloaded",
+            message: "Our servers are currently overloaded. Please try again shortly.",
+          },
+        }),
+      );
+    const success = Stream.make(
+      Response.makePart("text-delta", { id: "text-1", delta: "recovered" }),
+      Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+    );
+
+    const { committed, result } = await Effect.gen(function* () {
+      const runner = yield* InferenceRunner;
+      const store = yield* EDASessionStore;
+      const sessionState = yield* SessionState;
+      const fiber = yield* Effect.forkChild(
+        runner.runInference({
+          ...inferenceInput,
+          prompt: "hello",
+          eventSink: sessionState,
+        }),
+      );
+      yield* Effect.yieldNow;
+      expect(attempts).toEqual([0]);
+
+      yield* TestClock.adjust(Duration.millis(999));
+      expect(attempts).toEqual([0]);
+      yield* TestClock.adjust(Duration.millis(1));
+      expect(attempts).toEqual([0, 1]);
+
+      yield* TestClock.adjust(Duration.millis(1_999));
+      expect(attempts).toEqual([0, 1]);
+      yield* TestClock.adjust(Duration.millis(1));
+      expect(attempts).toEqual([0, 1, 2]);
+
+      const result = yield* Fiber.join(fiber);
+      const committed = yield* store.eventsAfter(SequenceNumber.make(0)).pipe(Stream.runCollect);
+      return { committed: Array.from(committed), result };
+    }).pipe(
+      Effect.provide(
+        makeResilientTestLayer([overload(), overload(), success], {}, (index) =>
+          attempts.push(index),
+        ),
+      ),
+      Effect.runPromise,
+    );
+
+    expect(result.terminal._tag).toBe("InferenceRunFinished");
+    expect(committed.map((entry) => entry.event.type)).toEqual([
+      "InferenceStarted",
+      "AssistantMessageCommitted",
+      "InferenceCompleted",
+    ]);
+  });
+
+  it("honours RateLimitError retryAfter on TestClock and fails fast when retryAfter exceeds the cap", async () => {
+    const attempts: Array<number> = [];
+    const rateLimited = (retryAfter: Duration.Duration) =>
+      Stream.fail(
+        AiError.make({
+          module: "EDAGoogleClient",
+          method: "streamGenerateContent",
+          reason: new AiError.RateLimitError({ retryAfter }),
+        }),
+      );
+    const success = Stream.make(
+      Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+    );
+
+    const recovered = await Effect.gen(function* () {
+      const runner = yield* InferenceRunner;
+      const sessionState = yield* SessionState;
+      const fiber = yield* Effect.forkChild(
+        runner.runInference({
+          ...inferenceInput,
+          prompt: "hello",
+          eventSink: sessionState,
+        }),
+      );
+      yield* Effect.yieldNow;
+      expect(attempts).toEqual([0]);
+      yield* TestClock.adjust(Duration.millis(3_999));
+      expect(attempts).toEqual([0]);
+      yield* TestClock.adjust(Duration.millis(1));
+      expect(attempts).toEqual([0, 1]);
+      return yield* Fiber.join(fiber);
+    }).pipe(
+      Effect.provide(
+        makeResilientTestLayer([rateLimited(Duration.seconds(4)), success], {}, (index) =>
+          attempts.push(index),
+        ),
+      ),
+      Effect.runPromise,
+    );
+    expect(recovered.terminal._tag).toBe("InferenceRunFinished");
+
+    const cappedAttempts: Array<number> = [];
+    const capped = await Effect.gen(function* () {
+      const runner = yield* InferenceRunner;
+      const store = yield* EDASessionStore;
+      const sessionState = yield* SessionState;
+      const result = yield* runner.runInference({
+        ...inferenceInput,
+        prompt: "hello",
+        eventSink: sessionState,
+      });
+      const committed = yield* store.eventsAfter(SequenceNumber.make(0)).pipe(Stream.runCollect);
+      return { committed: Array.from(committed), result };
+    }).pipe(
+      Effect.provide(
+        makeResilientTestLayer(
+          [rateLimited(Duration.seconds(60))],
+          { maxRetryAfter: Duration.seconds(30) },
+          (index) => cappedAttempts.push(index),
+        ),
+      ),
+      Effect.runPromise,
+    );
+    expect(cappedAttempts).toEqual([0]);
+    expect(capped.result.terminal._tag).toBe("InferenceRunFailed");
+    expect(capped.committed.find((e) => e.event.type === "InferenceFailed")).toMatchObject({
+      event: {
+        payload: {
+          error: {
+            code: "provider.rate_limited",
+            details: { failureClass: "RateLimited", attempts: 1 },
+          },
+        },
+      },
+    });
+  });
+
+  it("does not retry a failure after assistant output has already been emitted", async () => {
+    const attempts: Array<number> = [];
+    const midStreamFail = Stream.make(
+      Response.makePart("text-delta", { id: "text-1", delta: "partial answer" }),
+      Response.makePart("error", {
+        error: { code: "server_is_overloaded", message: "overloaded mid-stream" },
+      }),
+    );
+
+    const { committed, result } = await Effect.gen(function* () {
+      const runner = yield* InferenceRunner;
+      const store = yield* EDASessionStore;
+      const sessionState = yield* SessionState;
+      const result = yield* runner.runInference({
+        ...inferenceInput,
+        prompt: "hello",
+        eventSink: sessionState,
+      });
+      const committed = yield* store.eventsAfter(SequenceNumber.make(0)).pipe(Stream.runCollect);
+      return { committed: Array.from(committed), result };
+    }).pipe(
+      Effect.provide(makeResilientTestLayer([midStreamFail], {}, (index) => attempts.push(index))),
+      Effect.runPromise,
+    );
+
+    expect(attempts).toEqual([0]);
+    expect(result.terminal._tag).toBe("InferenceRunFailed");
+    expect(committed.map((entry) => entry.event.type)).toEqual([
+      "InferenceStarted",
+      "AssistantPartialCommitted",
+      "InferenceFailed",
+    ]);
+    expect(committed[2]).toMatchObject({
+      event: {
+        payload: {
+          error: {
+            code: "provider.overloaded",
+            message: "overloaded mid-stream",
+            details: { failureClass: "Overloaded", attempts: 1 },
+          },
+        },
+      },
+    });
+  });
+
+  it("persists classified code, provider message, and attempt count when retries are exhausted", async () => {
+    const attempts: Array<number> = [];
+    const overload = () =>
+      Stream.make(
+        Response.makePart("error", {
+          error: { code: "server_is_overloaded", message: "Service overloaded" },
+        }),
+      );
+
+    const { committed, result } = await Effect.gen(function* () {
+      const runner = yield* InferenceRunner;
+      const store = yield* EDASessionStore;
+      const sessionState = yield* SessionState;
+      const fiber = yield* Effect.forkChild(
+        runner.runInference({
+          ...inferenceInput,
+          prompt: "hello",
+          eventSink: sessionState,
+        }),
+      );
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust(Duration.seconds(1));
+      yield* TestClock.adjust(Duration.seconds(2));
+      const result = yield* Fiber.join(fiber);
+      const committed = yield* store.eventsAfter(SequenceNumber.make(0)).pipe(Stream.runCollect);
+      return { committed: Array.from(committed), result };
+    }).pipe(
+      Effect.provide(
+        makeResilientTestLayer([overload(), overload(), overload()], {}, (index) =>
+          attempts.push(index),
+        ),
+      ),
+      Effect.runPromise,
+    );
+
+    expect(attempts).toEqual([0, 1, 2]);
+    expect(result.terminal._tag).toBe("InferenceRunFailed");
+    expect(committed.find((entry) => entry.event.type === "InferenceFailed")).toMatchObject({
+      event: {
+        payload: {
+          error: {
+            code: "provider.overloaded",
+            message: "Service overloaded",
+            details: { failureClass: "Overloaded", attempts: 3 },
+          },
+        },
+      },
+    });
+  });
+
+  it("retries a pre-first-output idle timeout and fails without retry on a mid-stream idle timeout", async () => {
+    const preAttempts: Array<number> = [];
+    const success = Stream.make(
+      Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+    );
+    const recovered = await Effect.gen(function* () {
+      const runner = yield* InferenceRunner;
+      const sessionState = yield* SessionState;
+      const fiber = yield* Effect.forkChild(
+        runner.runInference({
+          ...inferenceInput,
+          prompt: "hello",
+          eventSink: sessionState,
+        }),
+      );
+      yield* Effect.yieldNow;
+      expect(preAttempts).toEqual([0]);
+      yield* TestClock.adjust(Duration.seconds(5));
+      yield* TestClock.adjust(Duration.seconds(1));
+      expect(preAttempts).toEqual([0, 1]);
+      return yield* Fiber.join(fiber);
+    }).pipe(
+      Effect.provide(
+        makeResilientTestLayer(
+          [Stream.never, success],
+          { idleTimeout: Duration.seconds(5) },
+          (index) => preAttempts.push(index),
+        ),
+      ),
+      Effect.runPromise,
+    );
+    expect(recovered.terminal._tag).toBe("InferenceRunFinished");
+
+    const midAttempts: Array<number> = [];
+    const stalledMidStream = Stream.make(
+      Response.makePart("text-delta", { id: "text-1", delta: "halfway" }),
+    ).pipe(Stream.concat(Stream.never));
+    const { committed, result } = await Effect.gen(function* () {
+      const runner = yield* InferenceRunner;
+      const store = yield* EDASessionStore;
+      const sessionState = yield* SessionState;
+      const fiber = yield* Effect.forkChild(
+        runner.runInference({
+          ...inferenceInput,
+          prompt: "hello",
+          eventSink: sessionState,
+        }),
+      );
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust(Duration.seconds(5));
+      const result = yield* Fiber.join(fiber);
+      const committed = yield* store.eventsAfter(SequenceNumber.make(0)).pipe(Stream.runCollect);
+      return { committed: Array.from(committed), result };
+    }).pipe(
+      Effect.provide(
+        makeResilientTestLayer([stalledMidStream], { idleTimeout: Duration.seconds(5) }, (index) =>
+          midAttempts.push(index),
+        ),
+      ),
+      Effect.runPromise,
+    );
+    expect(midAttempts).toEqual([0]);
+    expect(result.terminal._tag).toBe("InferenceRunFailed");
+    expect(committed.map((entry) => entry.event.type)).toEqual([
+      "InferenceStarted",
+      "AssistantPartialCommitted",
+      "InferenceFailed",
+    ]);
+    expect(committed[2]).toMatchObject({
+      event: {
+        payload: {
+          error: {
+            code: "provider.idle_timeout",
+            details: { failureClass: "IdleTimeout", timeoutMs: 5_000, attempts: 1 },
+          },
+        },
+      },
+    });
+  });
+
+  it("makes one attempt for non-retryable AiError failures and records their typed code", async () => {
+    const attempts: Array<number> = [];
+    const badRequest = Stream.fail(
+      AiError.make({
+        module: "EDAGoogleClient",
+        method: "streamGenerateContent",
+        reason: new AiError.InvalidRequestError({ description: "Invalid argument" }),
+      }),
+    );
+
+    const { committed, result } = await Effect.gen(function* () {
+      const runner = yield* InferenceRunner;
+      const store = yield* EDASessionStore;
+      const sessionState = yield* SessionState;
+      const result = yield* runner.runInference({
+        ...inferenceInput,
+        prompt: "hello",
+        eventSink: sessionState,
+      });
+      const committed = yield* store.eventsAfter(SequenceNumber.make(0)).pipe(Stream.runCollect);
+      return { committed: Array.from(committed), result };
+    }).pipe(
+      Effect.provide(makeResilientTestLayer([badRequest], {}, (index) => attempts.push(index))),
+      Effect.runPromise,
+    );
+
+    expect(attempts).toEqual([0]);
+    expect(result.terminal._tag).toBe("InferenceRunFailed");
+    expect(committed.find((entry) => entry.event.type === "InferenceFailed")).toMatchObject({
+      event: {
+        payload: {
+          error: {
+            code: "provider.invalid_request",
+            details: { failureClass: "NonRetryable", attempts: 1 },
+          },
         },
       },
     });
