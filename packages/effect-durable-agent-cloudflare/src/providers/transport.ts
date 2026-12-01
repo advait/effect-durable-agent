@@ -1,5 +1,12 @@
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
+import * as Headers from "effect/http/Headers";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
@@ -225,14 +232,99 @@ export interface EDAProviderTransportOptions {
   readonly anthropicBetas?: ReadonlyArray<string> | undefined;
 }
 
+/** Parse a `Retry-After` header (seconds or HTTP-date) into a delay measured from `now`. */
+export const parseRetryAfterHeader = (
+  raw: string | undefined,
+  now: number,
+): Duration.Duration | undefined => {
+  if (raw === undefined) return undefined;
+  const parsed = Headers.parseRetryAfter(raw);
+  return Result.isSuccess(parsed) ? Headers.retryAfterDelay(parsed.success, now) : undefined;
+};
+
+const MAX_PROVIDER_RETRIES = 2;
+const BASE_PROVIDER_RETRY_DELAY = Duration.millis(500);
+const MAX_PROVIDER_RETRY_AFTER_MS = 30_000;
+
+/** Transient provider and gateway statuses retried before any stream begins (408, 429, 5xx except 501/505). */
+const isRetryableProviderStatus = (status: number): boolean =>
+  status === 408 ||
+  status === 429 ||
+  (status >= 500 && status <= 599 && status !== 501 && status !== 505);
+
+const retryDecisionForResponse = (
+  response: HttpClientResponse.HttpClientResponse,
+  now: number,
+):
+  | { readonly retry: false }
+  | { readonly retry: true; readonly retryAfter: Duration.Duration | undefined } => {
+  const shouldRetry = response.headers["x-should-retry"]?.trim().toLowerCase();
+  if (shouldRetry === "false") return { retry: false };
+  if (shouldRetry !== "true" && !isRetryableProviderStatus(response.status)) {
+    return { retry: false };
+  }
+  const retryAfter = parseRetryAfterHeader(response.headers["retry-after"], now);
+  if (retryAfter !== undefined && Duration.toMillis(retryAfter) > MAX_PROVIDER_RETRY_AFTER_MS) {
+    return { retry: false };
+  }
+  return { retry: true, retryAfter };
+};
+
+class RetryableProviderResponse extends Data.TaggedError("RetryableProviderResponse")<{
+  readonly response: HttpClientResponse.HttpClientResponse;
+  readonly retryAfter: Duration.Duration | undefined;
+}> {}
+
+type RetryableAttemptError = HttpClientError.HttpClientError | RetryableProviderResponse;
+
+const isRetryableAttemptError = (error: RetryableAttemptError): boolean =>
+  error._tag === "RetryableProviderResponse" || error.reason._tag === "TransportError";
+
+const cancelResponseBody = (response: HttpClientResponse.HttpClientResponse): Effect.Effect<void> =>
+  Option.match(HttpClientResponse.toWeb(response), {
+    onNone: () => Effect.void,
+    onSome: (web) => {
+      const body = web.body;
+      return body === null
+        ? Effect.void
+        : Effect.ignore(
+            Effect.tryPromise({
+              try: () => body.cancel(),
+              catch: () => undefined,
+            }),
+          );
+    },
+  });
+
+/**
+ * Exponential backoff (500 ms, 1,000 ms; two retries = three attempts) over the Effect Clock.
+ * Respects `Retry-After` up to 30 s and cancels each discarded response body before retrying,
+ * leaving the final exhausted response intact for the adapter's error mapper.
+ */
+const providerRetrySchedule: Schedule.Schedule<Duration.Duration, RetryableAttemptError> =
+  Schedule.exponential(BASE_PROVIDER_RETRY_DELAY).pipe(
+    Schedule.while<RetryableAttemptError, Duration.Duration>(
+      ({ attempt, input }) => attempt <= MAX_PROVIDER_RETRIES && isRetryableAttemptError(input),
+    ),
+    Schedule.modifyDelay(({ input, duration }) => {
+      if (input._tag !== "RetryableProviderResponse") return Effect.succeed(duration);
+      const nextDelay =
+        input.retryAfter === undefined ? duration : Duration.max(duration, input.retryAfter);
+      // Only runs when another attempt is scheduled; exhausted retries return the response unread.
+      return Effect.as(cancelResponseBody(input.response), nextDelay);
+    }),
+  );
+
 /**
  * HttpClient for provider SDK clients. It replays native compaction items, applies the current
- * request override, and sends through the Cloudflare AI Gateway binding or `fetch`.
+ * request override, retries connection failures and transient HTTP statuses (408, 429, and 5xx
+ * including Cloudflare 524 and Anthropic 529) with per-attempt spans, and sends through the
+ * Cloudflare AI Gateway binding or `fetch`.
  */
 export const makeEDAProviderHttpClient = (
   options: EDAProviderTransportOptions,
-): HttpClient.HttpClient =>
-  HttpClient.make((request, url, signal) =>
+): HttpClient.HttpClient => {
+  const attemptClient = HttpClient.make((request, url, signal) =>
     Effect.gen(function* () {
       const override = yield* EDAProviderRequestOverride;
       const prepared = yield* Effect.try({
@@ -248,10 +340,10 @@ export const makeEDAProviderHttpClient = (
           });
           return override === undefined ? base : override.rewrite(base);
         },
-        catch: (cause) => transportError(request, cause, "EDA provider request preparation failed"),
+        catch: (cause) => encodeError(request, cause, "EDA provider request preparation failed"),
       });
       const response = yield* Effect.tryPromise({
-        try: () => send(options, request, prepared, signal),
+        try: () => sendOnce(options, request, prepared, signal),
         catch: (cause) =>
           transportError(
             request,
@@ -261,40 +353,48 @@ export const makeEDAProviderHttpClient = (
               : "Cloudflare AI Gateway request failed",
           ),
       });
-      if (override === undefined) {
-        return HttpClientResponse.fromWeb(request, response);
-      }
-      // Overridden calls hand the raw body to the executor; the adapter then sees the same bytes.
-      const text = yield* Effect.tryPromise({
-        try: () => response.text(),
-        catch: (cause) => transportError(request, cause, "Provider response read failed"),
-      });
-      override.onResponse(response.status, parseJson(text));
-      return HttpClientResponse.fromWeb(
-        request,
-        new Response(text, { status: response.status, headers: response.headers }),
-      );
+      return HttpClientResponse.fromWeb(request, response);
     }),
   );
 
-/**
- * Connection failures before any response are retried like the provider SDKs do (two retries with
- * backoff); a request that reached the provider and failed is returned as its HTTP response.
- */
-const send = async (
-  options: EDAProviderTransportOptions,
-  request: HttpClientRequest.HttpClientRequest,
-  prepared: EDAProviderRequest,
-  signal: AbortSignal,
-): Promise<Response> => {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await sendOnce(options, request, prepared, signal);
-    } catch (error) {
-      if (attempt >= 3 || signal.aborted) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
-    }
-  }
+  const retriedClient = HttpClient.transformResponse(attemptClient, (effect) =>
+    effect.pipe(
+      Effect.flatMap((response) =>
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const decision = retryDecisionForResponse(response, now);
+          if (!decision.retry) return response;
+          return yield* Effect.fail(
+            new RetryableProviderResponse({
+              response,
+              retryAfter: decision.retryAfter,
+            }),
+          );
+        }),
+      ),
+      Effect.retry(providerRetrySchedule),
+      Effect.catchTag("RetryableProviderResponse", ({ response }) => Effect.succeed(response)),
+    ),
+  );
+
+  return HttpClient.transformResponse(retriedClient, (effect) =>
+    Effect.gen(function* () {
+      const override = yield* EDAProviderRequestOverride;
+      const response = yield* effect;
+      if (override === undefined) return response;
+      // Overridden calls hand the raw body to the executor; the adapter then sees the same bytes.
+      const text = yield* response.text;
+      override.onResponse(response.status, parseJson(text));
+      const headers = Option.match(HttpClientResponse.toWeb(response), {
+        onNone: () => response.headers,
+        onSome: (web) => web.headers,
+      });
+      return HttpClientResponse.fromWeb(
+        response.request,
+        new Response(text, { status: response.status, headers }),
+      );
+    }),
+  );
 };
 
 const sendOnce = async (
@@ -367,6 +467,15 @@ const parseJson = (text: string): unknown => {
     return text;
   }
 };
+
+const encodeError = (
+  request: HttpClientRequest.HttpClientRequest,
+  cause: unknown,
+  description: string,
+) =>
+  new HttpClientError.HttpClientError({
+    reason: new HttpClientError.EncodeError({ request, cause, description }),
+  });
 
 const transportError = (
   request: HttpClientRequest.HttpClientRequest,
