@@ -1,5 +1,6 @@
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -11,6 +12,16 @@ import { ModelResolver } from "./model-resolver";
 import { makeUsagePayload } from "./provider-usage";
 import * as Prompt from "effect/ai/Prompt";
 import * as Response from "effect/ai/Response";
+import {
+  InferenceIdleTimeout,
+  InferenceResilienceConfig,
+  RetryableInferenceFailure,
+  classifyProviderFailure,
+  failurePayloadFromProviderFailure,
+  isRetryableProviderFailure,
+  makeInferenceRetrySchedule,
+  type ProviderFailure,
+} from "./inference-resilience";
 
 import { assertNeverError } from "../domain/assert-never";
 import type {
@@ -479,9 +490,35 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
       return yield* requireTerminal(terminal);
     });
 
+  const recordClassifiedFailure = (
+    eventSink: SessionEventSink,
+    state: RunInferenceState,
+    failure: ProviderFailure,
+    attempts: number,
+  ) =>
+    Effect.gen(function* () {
+      const stepped = step(state.inference, {
+        type: "error",
+        error: failurePayloadFromProviderFailure(failure, attempts),
+      });
+      const terminal = yield* interpretEmissions(
+        eventSink,
+        stepped.emissions,
+        stepped.next,
+        responseContextToParts(state.responseContext),
+      );
+      return {
+        ...state,
+        inference: stepped.next,
+        partsRecorded: state.partsRecorded + 1,
+        terminal: terminal ?? state.terminal,
+      } satisfies RunInferenceState;
+    });
+
   return {
     runInference: Effect.fn("agent.inference")(function* (input: RunInferenceInput) {
       const languageModel = yield* models.resolve(input.modelSelection);
+      const policy = yield* InferenceResilienceConfig;
       const inferenceIdentity = {
         runId: input.runId,
         turnId: input.turnId,
@@ -496,6 +533,8 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
       });
       const initialState = initialRunInferenceState(inferenceIdentity);
       const stateRef = yield* Ref.make(initialState);
+      const attemptsRef = yield* Ref.make(0);
+      const failureClassRef = yield* Ref.make<string | undefined>(undefined);
       const start = Effect.gen(function* () {
         const startedEvent = yield* events.inferenceStarted(inferenceIdentity);
         return yield* input.eventSink.appendDurable(startedEvent);
@@ -504,26 +543,117 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
         Effect.gen(function* () {
           const toolkit = yield* toolRegistry.getModelToolkit();
           const prompt = models.preparePrompt?.(input.modelSelection, Prompt.make(input.prompt));
-          const providerStream = (
-            languageModel.streamText({
-              prompt: prompt ?? input.prompt,
-              disableToolCallResolution: true,
-              ...(toolkit === undefined ? {} : { toolkit }),
-            } as never) as Stream.Stream<
-              Response.StreamPart<Record<string, never>>,
-              AiError.AiError
-            >
-          ).pipe(Stream.map((part) => part as InferenceRunnerStreamPart));
-          const state = yield* providerStream.pipe(
-            Stream.catchIf(isProviderStreamFailure, (error) =>
-              Stream.make(makeProviderErrorPart(error)),
-            ),
-            Stream.runFoldEffect(
-              () => initialState,
-              (current, part) =>
-                recordPart(input.eventSink, current, part, (next) => Ref.set(stateRef, next)).pipe(
-                  Effect.tap((next) => Ref.set(stateRef, next)),
-                ),
+          const runAttempt = Effect.gen(function* () {
+            const attempt = yield* Ref.updateAndGet(attemptsRef, (count) => count + 1);
+            yield* Ref.set(stateRef, initialState);
+            const hasOutputRef = yield* Ref.make(false);
+            const providerStream = (
+              languageModel.streamText({
+                prompt: prompt ?? input.prompt,
+                disableToolCallResolution: true,
+                ...(toolkit === undefined ? {} : { toolkit }),
+              } as never) as Stream.Stream<
+                Response.StreamPart<Record<string, never>>,
+                AiError.AiError
+              >
+            ).pipe(Stream.map((part) => part as InferenceRunnerStreamPart));
+            const timedStream = Duration.isFinite(policy.idleTimeout)
+              ? Stream.transformPull(providerStream, (pull) =>
+                  Effect.succeed(
+                    pull.pipe(
+                      Effect.timeoutOrElse({
+                        duration: policy.idleTimeout,
+                        orElse: () =>
+                          Effect.fail(
+                            new InferenceIdleTimeout({
+                              timeoutMs: Duration.toMillis(policy.idleTimeout),
+                            }),
+                          ),
+                      }),
+                    ),
+                  ),
+                )
+              : providerStream;
+            return yield* timedStream.pipe(
+              Stream.runFoldEffect(
+                () => initialState,
+                (current, part) =>
+                  Effect.gen(function* () {
+                    if (part.type === "error") {
+                      const classified = classifyProviderFailure(part.error);
+                      yield* Ref.set(failureClassRef, classified._tag);
+                      const hasOutput = yield* Ref.get(hasOutputRef);
+                      if (
+                        !hasOutput &&
+                        isRetryableProviderFailure(classified, policy.maxRetryAfter)
+                      ) {
+                        return yield* Effect.fail(
+                          new RetryableInferenceFailure({ failure: classified }),
+                        );
+                      }
+                      const failed = yield* recordClassifiedFailure(
+                        input.eventSink,
+                        current,
+                        classified,
+                        attempt,
+                      );
+                      yield* Ref.set(stateRef, failed);
+                      return failed;
+                    }
+                    if (part.type !== "response-metadata") {
+                      yield* Ref.set(hasOutputRef, true);
+                    }
+                    return yield* recordPart(input.eventSink, current, part, (next) =>
+                      Ref.set(stateRef, next),
+                    ).pipe(Effect.tap((next) => Ref.set(stateRef, next)));
+                  }),
+              ),
+              Effect.catchIf(
+                (
+                  error:
+                    | AiError.AiError
+                    | InferenceIdleTimeout
+                    | InferenceRunnerError
+                    | RetryableInferenceFailure,
+                ): error is AiError.AiError | InferenceIdleTimeout =>
+                  !(error instanceof RetryableInferenceFailure) &&
+                  !(error instanceof UnsupportedInferencePart) &&
+                  !(error instanceof EDASessionStoreError),
+                (error) =>
+                  Effect.gen(function* () {
+                    const classified = classifyProviderFailure(error);
+                    yield* Ref.set(failureClassRef, classified._tag);
+                    const hasOutput = yield* Ref.get(hasOutputRef);
+                    if (
+                      !hasOutput &&
+                      isRetryableProviderFailure(classified, policy.maxRetryAfter)
+                    ) {
+                      return yield* Effect.fail(
+                        new RetryableInferenceFailure({ failure: classified }),
+                      );
+                    }
+                    const latest = yield* Ref.get(stateRef);
+                    const failed = yield* recordClassifiedFailure(
+                      input.eventSink,
+                      latest,
+                      classified,
+                      attempt,
+                    );
+                    yield* Ref.set(stateRef, failed);
+                    return failed;
+                  }),
+              ),
+            );
+          });
+
+          const state = yield* runAttempt.pipe(
+            Effect.retry(makeInferenceRetrySchedule(policy)),
+            Effect.catchTag("RetryableInferenceFailure", ({ failure }) =>
+              Effect.gen(function* () {
+                const attempts = yield* Ref.get(attemptsRef);
+                const latest = yield* Ref.get(stateRef);
+                return yield* recordClassifiedFailure(input.eventSink, latest, failure, attempts);
+              }),
             ),
           );
           const terminal =
@@ -577,9 +707,13 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
         );
       };
       const guarded = yield* Effect.acquireUseRelease(start, body, release);
+      const attempts = yield* Ref.get(attemptsRef);
+      const failureClass = yield* Ref.get(failureClassRef);
       yield* annotateEdaSpan({
         "eda.provider.parts_recorded": guarded.value.partsRecorded,
         "eda.inference.terminal": guarded.value.terminal._tag,
+        "eda.inference.attempts": attempts,
+        ...(failureClass === undefined ? {} : { "eda.inference.failure_class": failureClass }),
         ...inferenceUsageAttributes(guarded.value.terminal),
         ...committedBatchAttributes(guarded.value.terminal.committed),
       });
@@ -751,11 +885,6 @@ const legacyAssistantPromptParts = (state: InferenceState): AssistantPromptParts
       : [Prompt.reasoningPart({ text: state.reasoningText })]),
     ...(state.assistantText.length === 0 ? [] : [Prompt.textPart({ text: state.assistantText })]),
   ]) ?? [Prompt.textPart({ text: "" })];
-
-const isProviderStreamFailure = (_error: AiError.AiError): _error is AiError.AiError => true;
-
-const makeProviderErrorPart = (error: unknown): InferenceRunnerStreamPart =>
-  Response.makePart("error", { error }) as InferenceRunnerStreamPart;
 
 const unsupportedProviderExecutedTool = (toolName: string, providerPartId: string) => ({
   type: "error" as const,
