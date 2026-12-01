@@ -557,21 +557,34 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
                 AiError.AiError
               >
             ).pipe(Stream.map((part) => part as InferenceRunnerStreamPart));
+            // Start the per-chunk idle timer only after the first part opens the stream so HTTP
+            // response acquisition and transport retries (e.g. a 125 s Cloudflare 524) are never
+            // cut short by the post-open idle budget.
             const timedStream = Duration.isFinite(policy.idleTimeout)
               ? Stream.transformPull(providerStream, (pull) =>
-                  Effect.succeed(
-                    pull.pipe(
-                      Effect.timeoutOrElse({
-                        duration: policy.idleTimeout,
-                        orElse: () =>
-                          Effect.fail(
-                            new InferenceIdleTimeout({
-                              timeoutMs: Duration.toMillis(policy.idleTimeout),
-                            }),
-                          ),
-                      }),
-                    ),
-                  ),
+                  Effect.sync(() => {
+                    let opened = false;
+                    return Effect.suspend(() => {
+                      if (!opened) {
+                        return Effect.tap(pull, () =>
+                          Effect.sync(() => {
+                            opened = true;
+                          }),
+                        );
+                      }
+                      return pull.pipe(
+                        Effect.timeoutOrElse({
+                          duration: policy.idleTimeout,
+                          orElse: () =>
+                            Effect.fail(
+                              new InferenceIdleTimeout({
+                                timeoutMs: Duration.toMillis(policy.idleTimeout),
+                              }),
+                            ),
+                        }),
+                      );
+                    });
+                  }),
                 )
               : providerStream;
             return yield* timedStream.pipe(

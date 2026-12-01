@@ -12,12 +12,14 @@ import { DurableEventEnvelope } from "effect-durable-agent/types/events";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as AiError from "effect/ai/AiError";
 import * as Prompt from "effect/ai/Prompt";
 import * as Tool from "effect/ai/Tool";
+import * as TestClock from "effect/testing/TestClock";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { googleAgentModelConfig, type EDAGoogleAgentSettings } from "./google";
@@ -802,6 +804,113 @@ describe("Gemini responses", () => {
     expect(recorded).toHaveLength(3);
     expect(events.some((event) => event.type === "RunCompleted")).toBe(true);
     expect(events.some((event) => event.type === "InferenceFailed")).toBe(false);
+  });
+
+  it("lets a 125 s Cloudflare 524 finish transport retries under the default 120 s idle timeout", async () => {
+    const answer = await fixture("gemini-answer.sse");
+    const runComposed = async (
+      replies: ReadonlyArray<{ readonly status: number; readonly body: string }>,
+    ) => {
+      let calls = 0;
+      const pendingResolvers: Array<() => void> = [];
+      vi.stubGlobal("fetch", async () => {
+        const reply = replies[calls++];
+        if (reply === undefined) throw new Error(`unexpected attempt ${calls}`);
+        await new Promise<void>((resolve) => {
+          pendingResolvers.push(resolve);
+        });
+        return new Response(reply.body, {
+          status: reply.status,
+          headers: {
+            "content-type": reply.status === 200 ? "text/event-stream" : "text/plain",
+          },
+        });
+      });
+
+      const layer = Layer.merge(
+        EDARuntime.Live({
+          modelSelection: { provider: "google", modelId: "gemini-4-neon" },
+        }).pipe(
+          Layer.provideMerge(
+            makeEdaTestLayer({
+              sessionId: SessionId.make(sequentialUuidV7(9_001)),
+              clock: "live",
+              modelResolverLayer: makeEDAMultiProviderModelResolverLayer({
+                google: { apiKey: "test-key" },
+                resolve: () => ({
+                  provider: "google",
+                  modelId: "gemini-4-neon",
+                  config: googleAgentModelConfig({ effort: "medium" }),
+                }),
+              }),
+            }),
+          ),
+        ),
+        TestClock.layer(),
+      );
+
+      const events = await Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* EDARuntime;
+          const commandId = CommandId.make(sequentialUuidV7(9_002));
+          const fiber = yield* Effect.forkChild(
+            runtime.submitAndBlock(
+              new SubmitMessageCommand({
+                commandId,
+                disposition: "queue",
+                content: [Prompt.textPart({ text: "Check status." })],
+              }),
+            ),
+          );
+          for (let i = 0; i < replies.length; i++) {
+            while (pendingResolvers.length === 0) {
+              yield* Effect.yieldNow;
+            }
+            // Advance past the 120 s idle timeout before the 125 s 524 response arrives.
+            yield* TestClock.adjust(Duration.seconds(125));
+            pendingResolvers.shift()?.();
+            yield* Effect.yieldNow;
+            if (i < replies.length - 1) {
+              yield* TestClock.adjust(Duration.seconds(2));
+            }
+          }
+          yield* Fiber.join(fiber);
+          const snapshot = yield* runtime.snapshot();
+          const raw = yield* runtime
+            .eventsAfter(SequenceNumber.make(0))
+            .pipe(
+              Effect.flatMap((stream) =>
+                stream.pipe(Stream.take(snapshot.state.lastSeq), Stream.runCollect),
+              ),
+            );
+          return Array.from(raw, (entry) => entry.event);
+        }),
+      ).pipe(Effect.provide(layer), Effect.runPromise);
+
+      return { calls, events };
+    };
+
+    const recovered = await runComposed([
+      { status: 524, body: "error code: 524\n" },
+      { status: 200, body: answer },
+    ]);
+    expect(recovered.calls).toBe(2);
+    expect(recovered.events.some((event) => event.type === "InferenceCompleted")).toBe(true);
+    expect(recovered.events.some((event) => event.type === "InferenceFailed")).toBe(false);
+
+    const exhausted = await runComposed([
+      { status: 524, body: "error code: 524\n" },
+      { status: 524, body: "error code: 524\n" },
+      { status: 524, body: "error code: 524\n" },
+    ]);
+    expect(exhausted.calls).toBe(3);
+    const failed = exhausted.events.find((event) => event.type === "InferenceFailed");
+    expect(failed?.type).toBe("InferenceFailed");
+    if (failed?.type === "InferenceFailed") {
+      expect(failed.payload.error.code).toBe("provider.server_error");
+      expect(failed.payload.error.message).toContain("HTTP 524");
+      expect(failed.payload.error.message).toContain("error code: 524");
+    }
   });
 
   it("preserves Google's status type on JSON 503 and HTTP status on empty 500 or plain-text 402", async () => {

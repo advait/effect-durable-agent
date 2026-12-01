@@ -77,6 +77,8 @@ export type ProviderFailure =
       readonly _tag: "Transport";
       readonly message: string;
       readonly details: unknown;
+      /** False when the HTTP transport already exhausted its retry budget for connection errors. */
+      readonly retryable: boolean;
     }
   | {
       readonly _tag: "IdleTimeout";
@@ -190,10 +192,20 @@ const classifyAiError = (error: AiError.AiError): ProviderFailure => {
         retryable: error.reason.http?.response?.status === undefined,
       };
     case "NetworkError":
+      if (error.reason.reason === "EncodeError" || error.reason.reason === "InvalidUrlError") {
+        return {
+          _tag: "NonRetryable",
+          message: error.message,
+          code: "provider.invalid_request",
+          details,
+        };
+      }
       return {
         _tag: "Transport",
         message: error.message,
         details,
+        // TransportError already ran through the HTTP transport's retry budget.
+        retryable: false,
       };
     case "UnknownError": {
       const status = error.reason.http?.response?.status;
@@ -294,8 +306,9 @@ export const isRetryableProviderFailure = (
       );
     case "ServerError":
       return failure.retryable;
-    case "Overloaded":
     case "Transport":
+      return failure.retryable;
+    case "Overloaded":
     case "IdleTimeout":
       return true;
     case "NonRetryable":

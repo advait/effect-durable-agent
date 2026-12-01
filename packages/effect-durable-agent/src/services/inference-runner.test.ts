@@ -1167,6 +1167,13 @@ describe("InferenceRunner resilience", () => {
 
   it("retries a pre-first-output idle timeout and fails without retry on a mid-stream idle timeout", async () => {
     const preAttempts: Array<number> = [];
+    const stalledAfterOpen = Stream.make(
+      Response.makePart("response-metadata", {
+        id: "resp_1",
+        modelId: "gpt-6.1-sol",
+        timestamp: undefined,
+      }),
+    ).pipe(Stream.concat(Stream.never));
     const success = Stream.make(
       Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
     );
@@ -1189,7 +1196,7 @@ describe("InferenceRunner resilience", () => {
     }).pipe(
       Effect.provide(
         makeResilientTestLayer(
-          [Stream.never, success],
+          [stalledAfterOpen, success],
           { idleTimeout: Duration.seconds(5) },
           (index) => preAttempts.push(index),
         ),

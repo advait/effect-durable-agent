@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.2
+
+Patch fix. No schema, checkpoint, protocol or public API change.
+
+- **Fix (core):** `InferenceRunner` starts its 120 s per-chunk idle timeout only after the first
+  part opens the provider stream, so HTTP response acquisition and transport retries (such as a
+  125 s Cloudflare `524` gateway timeout) are never cut off or mislabelled as
+  `provider.idle_timeout`.
+- **Fix (core):** `classifyProviderFailure` marks `NetworkError` (`TransportError`) non-retryable
+  at the inference layer (matching `ServerError` and `RateLimited` HTTP responses) so connection
+  failures stay bounded to the HTTP transport's 3 attempts instead of compounding to 9.
+
 ## 0.5.1
 
 Patch fix. No schema, checkpoint, protocol or public API change.
