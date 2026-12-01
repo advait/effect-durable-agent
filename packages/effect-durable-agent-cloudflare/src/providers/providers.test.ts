@@ -13,11 +13,20 @@ import {
   emptyContextProjection,
 } from "effect-durable-agent/domain/context-projection";
 import { initialReducedState } from "effect-durable-agent/domain/reduced-state";
+import { FixedClock, testNowMs } from "effect-durable-agent/testkit/layers";
 import { SequenceNumber } from "effect-durable-agent/types/core";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as Prompt from "effect/ai/Prompt";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as TestClock from "effect/testing/TestClock";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { prepareEDAAnthropicPrompt } from "./anthropic";
@@ -25,7 +34,13 @@ import {
   makeEDAMultiProviderModelResolverLayer,
   makeEDANativeCompactionExecutorLayer,
 } from "./providers";
-import { gatewayEndpoint, prepareNativeCompaction, rehydrateNativeCompaction } from "./transport";
+import {
+  EDAProviderRequestOverride,
+  gatewayEndpoint,
+  makeEDAProviderHttpClient,
+  prepareNativeCompaction,
+  rehydrateNativeCompaction,
+} from "./transport";
 
 const anthropicBlock = { type: "compaction", content: "summary text", signature: "sig-1" };
 
@@ -464,5 +479,347 @@ describe("multi-provider resolution", () => {
       return yield* resolver.resolve({ provider: "openai", modelId: "alias" });
     }).pipe(Effect.provide(layer), Effect.exit, Effect.runPromise);
     expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
+  });
+});
+
+describe("provider transport HTTP retries", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const makeTrackedResponse = (
+    status: number,
+    bodyText: string,
+    headers: Readonly<Record<string, string>> = {},
+  ) => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(bodyText));
+        controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return {
+      response: new Response(stream, { status, headers }),
+      wasCancelled: () => cancelled,
+    };
+  };
+
+  it("retries transient HTTP statuses with 500ms/1000ms backoff, cancels discarded bodies, and emits one span per attempt", async () => {
+    const first = makeTrackedResponse(524, "error code: 524\n");
+    const second = makeTrackedResponse(503, "overloaded");
+    const third = makeTrackedResponse(200, '{"ok":true}', { "content-type": "application/json" });
+    const responses = [first.response, second.response, third.response];
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      const next = responses[calls++];
+      if (next === undefined) throw new Error(`unexpected attempt ${calls}`);
+      return next;
+    });
+
+    const spans: Array<{ readonly name: string; readonly attributes: Map<string, unknown> }> = [];
+    const recordingTracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        const end = span.end.bind(span);
+        span.end = (endTime, exit) => {
+          end(endTime, exit);
+          spans.push({ name: span.name, attributes: new Map(span.attributes) });
+        };
+        return span;
+      },
+    });
+    const client = makeEDAProviderHttpClient({ provider: "google" });
+    const request = HttpClientRequest.post(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent",
+      { body: HttpBody.jsonUnsafe({ contents: [] }) },
+    );
+
+    const result = await Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(
+        client.execute(request).pipe(Effect.flatMap((response) => response.text)),
+      );
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust(Duration.millis(499));
+      expect(calls).toBe(1);
+      expect(first.wasCancelled()).toBe(true);
+
+      yield* TestClock.adjust(Duration.millis(1));
+      yield* TestClock.adjust(Duration.millis(999));
+      expect(calls).toBe(2);
+      expect(second.wasCancelled()).toBe(true);
+
+      yield* TestClock.adjust(Duration.millis(1));
+      expect(calls).toBe(3);
+
+      return yield* Fiber.join(fiber);
+    }).pipe(
+      Effect.provide(Layer.merge(TestClock.layer(), Layer.succeed(Tracer.Tracer, recordingTracer))),
+      Effect.runPromise,
+    );
+
+    expect(result).toBe('{"ok":true}');
+    expect(third.wasCancelled()).toBe(false);
+    const postSpans = spans.filter((span) => span.name === "POST");
+    expect(postSpans.map((span) => span.attributes.get("http.response.status_code"))).toEqual([
+      524, 503, 200,
+    ]);
+  });
+
+  it("keeps the final response body readable when retries are exhausted", async () => {
+    const replies = [
+      makeTrackedResponse(524, "error code: 524\n"),
+      makeTrackedResponse(524, "error code: 524\n"),
+      makeTrackedResponse(524, "error code: 524\n"),
+    ];
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      const next = replies[calls++];
+      if (next === undefined) throw new Error(`unexpected attempt ${calls}`);
+      return next.response;
+    });
+
+    const client = makeEDAProviderHttpClient({ provider: "google" });
+    const request = HttpClientRequest.post(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent",
+    );
+    const { status, text } = await client.execute(request).pipe(
+      Effect.flatMap((response) =>
+        Effect.map(response.text, (body) => ({ status: response.status, text: body })),
+      ),
+      Effect.provide(FixedClock(testNowMs)),
+      Effect.runPromise,
+    );
+
+    expect(calls).toBe(3);
+    expect(status).toBe(524);
+    expect(text).toBe("error code: 524\n");
+    expect(replies[0]?.wasCancelled()).toBe(true);
+    expect(replies[1]?.wasCancelled()).toBe(true);
+    expect(replies[2]?.wasCancelled()).toBe(false);
+  });
+
+  it("honours Retry-After up to 30 seconds and fails fast when Retry-After exceeds the cap", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return calls === 1
+        ? new Response("rate limited", { status: 429, headers: { "retry-after": "3" } })
+        : new Response("ok", { status: 200 });
+    });
+
+    const client = makeEDAProviderHttpClient({ provider: "openai" });
+    const request = HttpClientRequest.post("https://api.openai.com/v1/responses");
+    const status = await Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(client.execute(request));
+      yield* Effect.yieldNow;
+      expect(calls).toBe(1);
+      yield* TestClock.adjust(Duration.millis(2_999));
+      expect(calls).toBe(1);
+      yield* TestClock.adjust(Duration.millis(1));
+      expect(calls).toBe(2);
+      return (yield* Fiber.join(fiber)).status;
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise);
+    expect(status).toBe(200);
+
+    calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return new Response("too long", { status: 429, headers: { "retry-after": "60" } });
+    });
+    const capped = await client
+      .execute(request)
+      .pipe(Effect.provide(TestClock.layer()), Effect.runPromise);
+    expect(calls).toBe(1);
+    expect(capped.status).toBe(429);
+  });
+
+  it.each([
+    [400, {}],
+    [401, {}],
+    [402, {}],
+    [403, {}],
+    [404, {}],
+    [422, {}],
+    [501, {}],
+    [503, { "x-should-retry": "false" }],
+  ] as const)("does not retry HTTP %i (headers %j)", async (status, headers) => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return new Response("no retry", { status, headers });
+    });
+    const client = makeEDAProviderHttpClient({ provider: "anthropic" });
+    const response = await client
+      .execute(HttpClientRequest.post("https://api.anthropic.com/v1/messages"))
+      .pipe(Effect.provide(FixedClock(testNowMs)), Effect.runPromise);
+    expect(calls).toBe(1);
+    expect(response.status).toBe(status);
+  });
+
+  it("retries thrown connection errors via the Effect clock and does not retry request-preparation errors", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      if (calls < 3) throw new TypeError("connection reset");
+      return new Response("recovered", { status: 200 });
+    });
+    const client = makeEDAProviderHttpClient({ provider: "openai" });
+    const request = HttpClientRequest.post("https://api.openai.com/v1/responses");
+    const response = await Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(client.execute(request));
+      yield* Effect.yieldNow;
+      expect(calls).toBe(1);
+      yield* TestClock.adjust(Duration.millis(500));
+      expect(calls).toBe(2);
+      yield* TestClock.adjust(Duration.millis(1_000));
+      expect(calls).toBe(3);
+      return yield* Fiber.join(fiber);
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise);
+    expect(response.status).toBe(200);
+
+    let rewrites = 0;
+    const prepExit = await client.execute(request).pipe(
+      Effect.provideService(EDAProviderRequestOverride, {
+        rewrite: () => {
+          rewrites++;
+          throw new Error("bad rewrite");
+        },
+        onResponse: () => undefined,
+      }),
+      Effect.provide(FixedClock(testNowMs)),
+      Effect.exit,
+      Effect.runPromise,
+    );
+    expect(Exit.isFailure(prepExit)).toBe(true);
+    expect(rewrites).toBe(1);
+  });
+
+  it("calls EDAProviderRequestOverride.onResponse once with the final response after a retry", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return calls === 1
+        ? new Response("error code: 524\n", { status: 524 })
+        : new Response('{"summary":"done"}', {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+    });
+    const observed: Array<{ readonly status: number; readonly body: unknown }> = [];
+    const client = makeEDAProviderHttpClient({ provider: "openai" });
+    const response = await client
+      .execute(HttpClientRequest.post("https://api.openai.com/v1/responses"))
+      .pipe(
+        Effect.provideService(EDAProviderRequestOverride, {
+          rewrite: (req) => req,
+          onResponse: (status, body) => {
+            observed.push({ status, body });
+          },
+        }),
+        Effect.provide(FixedClock(testNowMs)),
+        Effect.runPromise,
+      );
+    expect(calls).toBe(2);
+    expect(response.status).toBe(200);
+    expect(observed).toEqual([{ status: 200, body: { summary: "done" } }]);
+  });
+
+  it("stops retrying immediately when interrupted during backoff", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return new Response("busy", { status: 503 });
+    });
+    const client = makeEDAProviderHttpClient({ provider: "google" });
+    const request = HttpClientRequest.post(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent",
+    );
+    await Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(client.execute(request));
+      yield* TestClock.adjust(Duration.millis(100));
+      expect(calls).toBe(1);
+      yield* Fiber.interrupt(fiber);
+      yield* TestClock.adjust(Duration.seconds(10));
+      expect(calls).toBe(1);
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise);
+  });
+
+  it("recovers Anthropic and OpenAI model calls from a transient HTTP 524 through the shared transport", async () => {
+    let anthropicCalls = 0;
+    vi.stubGlobal("fetch", async () => {
+      anthropicCalls++;
+      if (anthropicCalls === 1) {
+        return new Response("error code: 524\n", { status: 524 });
+      }
+      const sse = anthropicStream({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        usage: { input_tokens: 5, output_tokens: 2 },
+      });
+      return new Response(sse.text, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+
+    const layer = makeEDAMultiProviderModelResolverLayer({
+      anthropic: { apiKey: "sk-ant-test" },
+      openai: { apiKey: "sk-openai-test" },
+      resolve: (selection) =>
+        selection?.provider === "anthropic"
+          ? { provider: "anthropic", modelId: selection.modelId, config: {} }
+          : { provider: "openai", modelId: selection?.modelId ?? "gpt-6.1-sol", config: {} },
+    });
+
+    const anthropicParts = await Effect.gen(function* () {
+      const resolver = yield* ModelResolver;
+      const model = yield* resolver.resolve({ provider: "anthropic", modelId: "claude-opus-5-5" });
+      return yield* model.streamText({ prompt: "hi" }).pipe(Stream.runCollect);
+    }).pipe(Effect.provide(layer), Effect.provide(FixedClock(testNowMs)), Effect.runPromise);
+    expect(anthropicCalls).toBe(2);
+    expect(Array.from(anthropicParts).some((part) => part.type === "finish")).toBe(true);
+
+    let openAiCalls = 0;
+    vi.stubGlobal("fetch", async () => {
+      openAiCalls++;
+      if (openAiCalls === 1) {
+        return new Response("error code: 524\n", { status: 524 });
+      }
+      const events = [
+        {
+          type: "response.completed",
+          sequence_number: 1,
+          response: {
+            id: "resp_1",
+            object: "response",
+            created_at: 1,
+            status: "completed",
+            model: "gpt-6.1-sol",
+            output: [],
+            usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+          },
+        },
+      ];
+      return new Response(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    });
+    const openAiParts = await Effect.gen(function* () {
+      const resolver = yield* ModelResolver;
+      const model = yield* resolver.resolve({ provider: "openai", modelId: "gpt-6.1-sol" });
+      return yield* model.streamText({ prompt: "hi" }).pipe(Stream.runCollect);
+    }).pipe(Effect.provide(layer), Effect.provide(FixedClock(testNowMs)), Effect.runPromise);
+    expect(openAiCalls).toBe(2);
+    expect(Array.from(openAiParts).some((part) => part.type === "finish")).toBe(true);
   });
 });

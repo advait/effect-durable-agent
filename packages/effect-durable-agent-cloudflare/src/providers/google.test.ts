@@ -4,11 +4,12 @@ import { sequentialUuidV7 } from "effect-durable-agent/services/id-generator";
 import { ModelResolver } from "effect-durable-agent/services/model-resolver";
 import { EDARuntime } from "effect-durable-agent/services/runtime";
 import { makeEDAToolkit } from "effect-durable-agent/services/tool-registry";
-import { makeEdaTestLayer } from "effect-durable-agent/testkit/layers";
+import { FixedClock, makeEdaTestLayer, testNowMs } from "effect-durable-agent/testkit/layers";
 import { SubmitMessageCommand } from "effect-durable-agent/types/commands";
 import { JsonPromptFilePart } from "effect-durable-agent/domain/reduced-state-schema";
 import { CommandId, SequenceNumber, SessionId } from "effect-durable-agent/types/core";
 import { DurableEventEnvelope } from "effect-durable-agent/types/events";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -57,6 +58,7 @@ interface Recorded {
 interface Reply {
   readonly status?: number;
   readonly body: string;
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 const stubFetch = (replies: ReadonlyArray<Reply>) => {
@@ -71,7 +73,7 @@ const stubFetch = (replies: ReadonlyArray<Reply>) => {
     if (reply === undefined) throw new Error(`unexpected request ${recorded.length}`);
     return new Response(reply.body, {
       status: reply.status ?? 200,
-      headers: { "content-type": "text/event-stream" },
+      headers: { "content-type": "text/event-stream", ...reply.headers },
     });
   });
   return recorded;
@@ -169,7 +171,12 @@ const streamParts = (prompt: Prompt.RawInput) =>
     return yield* model
       .streamText({ prompt, toolkit, disableToolCallResolution: true })
       .pipe(Stream.runCollect);
-  }).pipe(Effect.provide(resolverLayer()), Effect.exit, Effect.runPromise);
+  }).pipe(
+    Effect.provide(resolverLayer()),
+    Effect.provide(FixedClock(testNowMs)),
+    Effect.exit,
+    Effect.runPromise,
+  );
 
 const failureReason = (exit: Exit.Exit<unknown, unknown>) => {
   if (Exit.isSuccess(exit)) throw new Error("expected the stream to fail");
@@ -748,20 +755,81 @@ describe("Gemini responses", () => {
     );
   });
 
-  it("maps a 429 to RateLimitError", async () => {
+  it("maps a 429 to RateLimitError and parses Retry-After", async () => {
+    const body = JSON.stringify({
+      error: {
+        code: 429,
+        message: "Resource has been exhausted.",
+        status: "RESOURCE_EXHAUSTED",
+      },
+    });
+    stubFetch([{ status: 429, headers: { "retry-after": "45" }, body }]);
+    const reason = failureReason(await streamParts("hi"));
+    expect(reason._tag).toBe("RateLimitError");
+    if (reason._tag === "RateLimitError") {
+      expect(reason.retryAfter).toEqual(Duration.seconds(45));
+    }
+  });
+
+  it("preserves HTTP status and response body on a 524 gateway timeout instead of 'Server error'", async () => {
+    const recorded = stubFetch([
+      { status: 524, headers: { "content-type": "text/plain" }, body: "error code: 524\n" },
+      { status: 524, headers: { "content-type": "text/plain" }, body: "error code: 524\n" },
+      { status: 524, headers: { "content-type": "text/plain" }, body: "error code: 524\n" },
+    ]);
+    const events = await geminiSession(["Check production health."]);
+    expect(recorded).toHaveLength(3);
+    const failed = events.find((event) => event.type === "RunFailed");
+    expect(failed?.type).toBe("RunFailed");
+    if (failed?.type === "RunFailed") {
+      expect(failed.payload.error.message).toContain("HTTP 524");
+      expect(failed.payload.error.message).toContain("error code: 524");
+      expect(failed.payload.error.message).not.toContain("Internal provider error: Server error");
+    }
+  });
+
+  it("recovers a Gemini session when a turn hits a transient HTTP 524 before succeeding", async () => {
+    const [toolCalls, answer] = await Promise.all([
+      fixture("gemini-tool-calls.sse"),
+      fixture("gemini-answer.sse"),
+    ]);
+    const recorded = stubFetch([
+      { body: toolCalls },
+      { status: 524, headers: { "content-type": "text/plain" }, body: "error code: 524\n" },
+      { body: answer },
+    ]);
+    const events = await geminiSession(["Plan a two-city picnic."]);
+    expect(recorded).toHaveLength(3);
+    expect(events.some((event) => event.type === "RunCompleted")).toBe(true);
+    expect(events.some((event) => event.type === "InferenceFailed")).toBe(false);
+  });
+
+  it("preserves Google's status type on JSON 503 and HTTP status on empty 500 or plain-text 402", async () => {
     stubFetch([
       {
-        status: 429,
+        status: 503,
+        headers: { "x-should-retry": "false" },
         body: JSON.stringify({
-          error: {
-            code: 429,
-            message: "Resource has been exhausted.",
-            status: "RESOURCE_EXHAUSTED",
-          },
+          error: { code: 503, message: "The model is overloaded.", status: "UNAVAILABLE" },
         }),
       },
     ]);
-    expect(failureReason(await streamParts("hi"))._tag).toBe("RateLimitError");
+    const overloaded = failureReason(await streamParts("hi"));
+    expect(overloaded._tag).toBe("InternalProviderError");
+    expect(overloaded.message).toContain("The model is overloaded.");
+    expect(overloaded.message).toContain("UNAVAILABLE");
+
+    stubFetch([{ status: 500, headers: { "x-should-retry": "false" }, body: "" }]);
+    const empty500 = failureReason(await streamParts("hi"));
+    expect(empty500._tag).toBe("InternalProviderError");
+    expect(empty500.message).toContain("HTTP 500");
+    expect(empty500.message).not.toContain("Server error");
+
+    stubFetch([{ status: 402, body: "gateway key missing" }]);
+    const payment = failureReason(await streamParts("hi"));
+    expect(payment._tag).toBe("UnknownError");
+    expect(payment.message).toContain("HTTP 402");
+    expect(payment.message).toContain("gateway key missing");
   });
 
   it("maps an error event sent after the stream started by its code", async () => {
