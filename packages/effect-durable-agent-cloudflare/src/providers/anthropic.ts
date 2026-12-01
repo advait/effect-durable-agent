@@ -1,12 +1,18 @@
 import { AnthropicClient, AnthropicLanguageModel } from "@effect/ai-anthropic";
 import { isEDACacheBreakpoint } from "effect-durable-agent/services/prompt-projector";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import type * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Prompt from "effect/ai/Prompt";
 import * as HttpClient from "effect/http/HttpClient";
 
-import { makeEDAProviderHttpClient, prepareNativeCompaction } from "./transport";
+import {
+  enrichProviderAiError,
+  makeEDAProviderHttpClient,
+  prepareNativeCompaction,
+} from "./transport";
 
 /** Anthropic request defaults for one resolved model (everything but `model`). */
 export type EDAAnthropicModelConfig = Omit<typeof AnthropicLanguageModel.Config.Service, "model">;
@@ -31,7 +37,7 @@ export const makeEDAAnthropicClientLayer = (
       "ANTHROPIC_API_KEY is required unless Anthropic traffic goes through a Cloudflare AI Gateway binding with a stored key.",
     );
   }
-  return AnthropicClient.layer({
+  const base = AnthropicClient.layer({
     ...(apiKey === undefined ? {} : { apiKey: Redacted.make(apiKey) }),
     ...(options.apiUrl === undefined ? {} : { apiUrl: options.apiUrl }),
   }).pipe(
@@ -46,6 +52,25 @@ export const makeEDAAnthropicClientLayer = (
       ),
     ),
   );
+  return Layer.effect(
+    AnthropicClient.AnthropicClient,
+    Effect.map(AnthropicClient.AnthropicClient, (client) => ({
+      ...client,
+      createMessage: (opts) =>
+        client.createMessage(opts).pipe(Effect.mapError(enrichProviderAiError)),
+      createMessageStream: (opts) =>
+        client.createMessageStream(opts).pipe(
+          Effect.mapError(enrichProviderAiError),
+          Effect.map(([response, stream]) => {
+            const next: [typeof response, typeof stream] = [
+              response,
+              Stream.mapError(stream, enrichProviderAiError),
+            ];
+            return next;
+          }),
+        ),
+    })),
+  ).pipe(Layer.provide(base));
 };
 
 /** Beta that lets requests choose what happens to thinking bound to an edited conversation. */

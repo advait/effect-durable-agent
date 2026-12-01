@@ -822,4 +822,52 @@ describe("provider transport HTTP retries", () => {
     expect(openAiCalls).toBe(2);
     expect(Array.from(openAiParts).some((part) => part.type === "finish")).toBe(true);
   });
+
+  it("preserves HTTP status and response excerpt on exhausted Anthropic and OpenAI 524 errors", async () => {
+    vi.stubGlobal("fetch", async () => new Response("error code: 524\n", { status: 524 }));
+    const layer = makeEDAMultiProviderModelResolverLayer({
+      anthropic: { apiKey: "sk-ant-test" },
+      openai: { apiKey: "sk-openai-test" },
+      resolve: (selection) =>
+        selection?.provider === "anthropic"
+          ? { provider: "anthropic", modelId: selection.modelId, config: {} }
+          : { provider: "openai", modelId: selection?.modelId ?? "gpt-6.1-sol", config: {} },
+    });
+
+    const anthropicExit = await Effect.gen(function* () {
+      const resolver = yield* ModelResolver;
+      const model = yield* resolver.resolve({ provider: "anthropic", modelId: "claude-opus-5-5" });
+      return yield* model.streamText({ prompt: "hi" }).pipe(Stream.runCollect);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provide(FixedClock(testNowMs)),
+      Effect.exit,
+      Effect.runPromise,
+    );
+    expect(Exit.isFailure(anthropicExit)).toBe(true);
+    if (Exit.isFailure(anthropicExit)) {
+      const message = String(Cause.squash(anthropicExit.cause));
+      expect(message).toContain("HTTP 524");
+      expect(message).toContain("error code: 524");
+      expect(message).not.toContain("Server error");
+    }
+
+    const openAiExit = await Effect.gen(function* () {
+      const resolver = yield* ModelResolver;
+      const model = yield* resolver.resolve({ provider: "openai", modelId: "gpt-6.1-sol" });
+      return yield* model.streamText({ prompt: "hi" }).pipe(Stream.runCollect);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provide(FixedClock(testNowMs)),
+      Effect.exit,
+      Effect.runPromise,
+    );
+    expect(Exit.isFailure(openAiExit)).toBe(true);
+    if (Exit.isFailure(openAiExit)) {
+      const message = String(Cause.squash(openAiExit.cause));
+      expect(message).toContain("HTTP 524");
+      expect(message).toContain("error code: 524");
+      expect(message).not.toContain("Server error");
+    }
+  });
 });

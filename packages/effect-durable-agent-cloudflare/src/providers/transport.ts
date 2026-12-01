@@ -13,6 +13,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import type * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import type * as Schema from "effect/Schema";
+import * as AiError from "effect/ai/AiError";
 import * as Prompt from "effect/ai/Prompt";
 import { getNativeCompaction } from "effect-durable-agent/services/prompt-projector";
 
@@ -240,6 +241,47 @@ export const parseRetryAfterHeader = (
   if (raw === undefined) return undefined;
   const parsed = Headers.parseRetryAfter(raw);
   return Result.isSuccess(parsed) ? Headers.retryAfterDelay(parsed.success, now) : undefined;
+};
+
+/**
+ * Restore HTTP status and response excerpt on upstream `@effect/ai-*` `InternalProviderError` and
+ * `UnknownError` reasons that collapse non-JSON 5xx responses (such as a Cloudflare 524) to
+ * `"Server error"` or an empty description.
+ */
+export const enrichProviderAiError = (error: AiError.AiError): AiError.AiError => {
+  const { reason } = error;
+  if (reason._tag !== "InternalProviderError" && reason._tag !== "UnknownError") {
+    return error;
+  }
+  const http = reason.http;
+  const status = http?.response?.status;
+  if (status === undefined) return error;
+  const existing = reason.description?.trim();
+  if (existing !== undefined && existing !== "" && existing !== "Server error") {
+    return error;
+  }
+  const trimmedBody = http?.body?.trim();
+  const body = trimmedBody === undefined || trimmedBody === "" ? undefined : trimmedBody;
+  const description =
+    body === undefined
+      ? `HTTP ${status}`
+      : `HTTP ${status} Response: ${body.length > 200 ? `${body.slice(0, 200)}...` : body}`;
+  return AiError.make({
+    module: error.module,
+    method: error.method,
+    reason:
+      reason._tag === "InternalProviderError"
+        ? new AiError.InternalProviderError({
+            description,
+            metadata: reason.metadata,
+            ...(http === undefined ? {} : { http }),
+          })
+        : new AiError.UnknownError({
+            description,
+            metadata: reason.metadata,
+            ...(http === undefined ? {} : { http }),
+          }),
+  });
 };
 
 const MAX_PROVIDER_RETRIES = 2;
