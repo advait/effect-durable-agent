@@ -4,10 +4,11 @@ import type { ModelSelectionPayload } from "effect-durable-agent/types/events";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import * as Stream from "effect/Stream";
 import type * as LanguageModel from "effect/ai/LanguageModel";
 import * as HttpClient from "effect/http/HttpClient";
 
-import { makeEDAProviderHttpClient } from "./transport";
+import { enrichProviderAiError, makeEDAProviderHttpClient } from "./transport";
 
 /** Provider request defaults accepted by EDA's OpenAI Responses model adapter. */
 export type EDAOpenAiModelConfig = Omit<typeof OpenAiLanguageModel.Config.Service, "model">;
@@ -81,7 +82,7 @@ export const makeEDAOpenAiClientLayer = (options: {
       "OPENAI_API_KEY is required unless the EDA OpenAI client is backed by a Cloudflare AI Gateway binding.",
     );
   }
-  return OpenAiClient.layer({
+  const base = OpenAiClient.layer({
     ...(apiKey === undefined ? {} : { apiKey: Redacted.make(apiKey) }),
     ...(options.apiUrl === undefined ? {} : { apiUrl: options.apiUrl }),
   }).pipe(
@@ -92,6 +93,26 @@ export const makeEDAOpenAiClientLayer = (options: {
       ),
     ),
   );
+  return Layer.effect(
+    OpenAiClient.OpenAiClient,
+    Effect.map(OpenAiClient.OpenAiClient, (client) => ({
+      ...client,
+      createResponse: (opts) =>
+        client.createResponse(opts).pipe(Effect.mapError(enrichProviderAiError)),
+      createResponseStream: (opts) =>
+        client.createResponseStream(opts).pipe(
+          Effect.mapError(enrichProviderAiError),
+          Effect.map(
+            ([response, stream]) =>
+              [response, Stream.mapError(stream, enrichProviderAiError)] as const,
+          ),
+        ),
+      createEmbedding: (opts) =>
+        client.createEmbedding(opts).pipe(Effect.mapError(enrichProviderAiError)),
+      createDecisions: (opts) =>
+        client.createDecisions(opts).pipe(Effect.mapError(enrichProviderAiError)),
+    })),
+  ).pipe(Layer.provide(base));
 };
 
 const optionalNonEmptyString = (value: string | undefined): string | undefined => {
