@@ -110,6 +110,8 @@ export interface CommandRecord {
   readonly admissionTrace?: EDAEventTrace;
   readonly startedSeq?: SequenceNumber;
   readonly terminal?: CommandTerminal;
+  /** Consecutive startup recoveries for this command without forward progress (`TurnCompleted` or `ToolCallCompleted`). */
+  readonly consecutiveRecoveries?: number;
 }
 
 /** Terminal run state folded from run lifecycle events. */
@@ -394,7 +396,7 @@ export const initialReducedState: ReducedState = {
 export const frameworkReducedStateReducerName = "_eda.framework.reduced-state";
 
 /** Schema version for the framework-owned `ReducedState` checkpoint payload. */
-export const frameworkReducedStateReducerSchemaVersion = 8;
+export const frameworkReducedStateReducerSchemaVersion = 9;
 
 /** JSON payload stored for the framework-owned reduced-state reducer checkpoint. */
 export type ReducedStateCheckpointCommandRecord = Omit<CommandRecord, "command">;
@@ -875,6 +877,15 @@ export const foldFrameworkBatch = (
           ...record,
           terminal: { _tag: "Completed", seq } as CommandTerminal,
         }));
+        pruneSupersededRecoveryAttempts(
+          { runs, recoveryContinuations, turns, inferences, messages },
+          commandId,
+          undefined,
+          undefined,
+          runSchedulingRequest?.work._tag === "Recovery"
+            ? runSchedulingRequest.work.interruptedRunId
+            : undefined,
+        );
         break;
       }
       case commandFailedEventType: {
@@ -883,6 +894,15 @@ export const foldFrameworkBatch = (
           ...record,
           terminal: { _tag: "Failed", seq, error } as CommandTerminal,
         }));
+        pruneSupersededRecoveryAttempts(
+          { runs, recoveryContinuations, turns, inferences, messages },
+          commandId,
+          undefined,
+          undefined,
+          runSchedulingRequest?.work._tag === "Recovery"
+            ? runSchedulingRequest.work.interruptedRunId
+            : undefined,
+        );
         break;
       }
       case commandCancelledEventType: {
@@ -955,7 +975,7 @@ export const foldFrameworkBatch = (
         break;
       }
       case turnCompletedEventType: {
-        const { turnId, usage } = event.payload;
+        const { runId, turnId, usage } = event.payload;
         updateExisting(turns, turnId, (record) => ({
           ...record,
           ...terminalTiming(record, eventCreatedAtMs),
@@ -965,6 +985,7 @@ export const foldFrameworkBatch = (
             ...(usage === undefined ? {} : { usage }),
           } as TurnTerminal,
         }));
+        resetCommandConsecutiveRecoveries(commands, runs, runId);
         break;
       }
       case turnFailedEventType: {
@@ -1090,6 +1111,11 @@ export const foldFrameworkBatch = (
             promptPart,
           } as ToolTerminal,
         }));
+        resetCommandConsecutiveRecoveries(
+          commands,
+          runs,
+          toolCalls.get(toolCallId)?.decision?.runId,
+        );
         break;
       }
       case toolCallFailedEventType: {
@@ -1429,6 +1455,24 @@ export const foldFrameworkBatch = (
         const { continuation } = event.payload;
         if (continuation !== undefined) {
           recoveryContinuations.set(continuation.replacementRunId, { ...continuation, seq });
+          upsert(
+            commands,
+            continuation.commandId,
+            { commandId: continuation.commandId },
+            (record) => ({
+              ...record,
+              consecutiveRecoveries: (record.consecutiveRecoveries ?? 0) + 1,
+            }),
+          );
+          pruneSupersededRecoveryAttempts(
+            { runs, recoveryContinuations, turns, inferences, messages },
+            continuation.commandId,
+            continuation.interruptedRunId,
+            continuation.replacementRunId,
+            runSchedulingRequest?.work._tag === "Recovery"
+              ? runSchedulingRequest.work.interruptedRunId
+              : undefined,
+          );
         }
         break;
       }
@@ -1510,6 +1554,101 @@ interface MutableReplayMaps {
   readonly stopRequests: BatchMap<CommandId, StopRequestRecord>;
   readonly compactions: BatchMap<CompactionId, CompactionRecord>;
 }
+
+/**
+ * Drop strictly earlier superseded `run.interrupted` attempts for `commandId` while retaining the
+ * most recent predecessor (`keepInterruptedRunId` or latest by `startedSeq`) so same-batch metrics,
+ * diagnostics, and deferred-grant predecessor lookups remain intact. Never prunes runs that
+ * produced completed turns, committed assistant messages, or active legacy targeted steers.
+ */
+const pruneSupersededRecoveryAttempts = (
+  maps: Pick<
+    MutableReplayMaps,
+    "runs" | "recoveryContinuations" | "turns" | "inferences" | "messages"
+  >,
+  commandId: CommandId,
+  keepInterruptedRunId?: RunId,
+  keepReplacementRunId?: RunId,
+  pendingRecoveryInterruptedRunId?: RunId,
+): void => {
+  const interruptedRuns: Array<RunRecord> = [];
+  for (const run of maps.runs.value.values()) {
+    if (
+      run.terminal?._tag === "Failed" &&
+      run.terminal.error.code === "run.interrupted" &&
+      run.commandIds.includes(commandId)
+    ) {
+      interruptedRuns.push(run);
+    }
+  }
+  if (interruptedRuns.length === 0) return;
+
+  let retainedRunId = keepInterruptedRunId;
+  if (retainedRunId === undefined) {
+    let latestSeq = -1;
+    for (const run of interruptedRuns) {
+      if (Number(run.startedSeq) >= latestSeq) {
+        latestSeq = Number(run.startedSeq);
+        retainedRunId = run.runId;
+      }
+    }
+  }
+
+  const protectedRunIds = new Set<RunId>();
+  if (retainedRunId !== undefined) protectedRunIds.add(retainedRunId);
+  if (keepReplacementRunId !== undefined) protectedRunIds.add(keepReplacementRunId);
+  if (pendingRecoveryInterruptedRunId !== undefined) {
+    protectedRunIds.add(pendingRecoveryInterruptedRunId);
+  }
+
+  const candidateIds = new Set<RunId>();
+  for (const run of interruptedRuns) {
+    if (!protectedRunIds.has(run.runId)) {
+      candidateIds.add(run.runId);
+    }
+  }
+  if (candidateIds.size === 0) return;
+
+  for (const turn of maps.turns.value.values()) {
+    if (candidateIds.has(turn.runId) && turn.terminal?._tag === "Completed") {
+      candidateIds.delete(turn.runId);
+    }
+  }
+  if (candidateIds.size === 0) return;
+
+  for (const message of maps.messages.value.values()) {
+    if (message._tag === "Assistant" && candidateIds.has(message.runId)) {
+      candidateIds.delete(message.runId);
+    } else if (
+      message._tag === "Steering" &&
+      message.consumedSeq === undefined &&
+      message.cancelledSeq === undefined &&
+      candidateIds.has(message.runId)
+    ) {
+      candidateIds.delete(message.runId);
+    }
+  }
+  if (candidateIds.size === 0) return;
+
+  for (const runId of candidateIds) {
+    maps.runs.delete(runId);
+  }
+  for (const [turnId, turn] of maps.turns.value) {
+    if (candidateIds.has(turn.runId) && turn.terminal?._tag === "Failed") {
+      maps.turns.delete(turnId);
+    }
+  }
+  for (const [inferenceId, inference] of maps.inferences.value) {
+    if (candidateIds.has(inference.runId) && inference.terminal?._tag === "Failed") {
+      maps.inferences.delete(inferenceId);
+    }
+  }
+  for (const [replacementRunId, continuation] of maps.recoveryContinuations.value) {
+    if (candidateIds.has(replacementRunId) || candidateIds.has(continuation.interruptedRunId)) {
+      maps.recoveryContinuations.delete(replacementRunId);
+    }
+  }
+};
 
 /** Drop runtime state made model-invisible by a context rebase; storage remains append-only. */
 const pruneForContextRebase = (
@@ -1755,6 +1894,24 @@ const updateExisting = <K, V>(map: BatchMap<K, V>, key: K, update: (record: V) =
   const record = map.get(key);
   if (record !== undefined) {
     map.set(key, update(record));
+  }
+};
+
+/** Clear consecutive startup-recovery counts for every command owning `runId` after real forward progress. */
+const resetCommandConsecutiveRecoveries = (
+  commands: BatchMap<CommandId, CommandRecord>,
+  runs: BatchMap<RunId, RunRecord>,
+  runId: RunId | undefined,
+): void => {
+  if (runId === undefined) return;
+  const run = runs.get(runId);
+  if (run === undefined) return;
+  for (const commandId of run.commandIds) {
+    const command = commands.get(commandId);
+    if (command?.consecutiveRecoveries !== undefined) {
+      const { consecutiveRecoveries: _cleared, ...rest } = command;
+      commands.set(commandId, rest);
+    }
   }
 };
 

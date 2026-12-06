@@ -12,9 +12,12 @@ import * as Prompt from "effect/ai/Prompt";
 import * as Response from "effect/ai/Response";
 import { describe, expect, it } from "vite-plus/test";
 
-import { ResumePendingMessagesCommand } from "../types/commands";
+import { ResumePendingMessagesCommand, SubmitMessageCommand } from "../types/commands";
 import { CompactionId } from "../types/core";
 import { FailurePayload } from "../types/events";
+import { isSessionRecoveryPlanEmpty, planSessionRecovery } from "../domain/recovery-policy";
+import { RunScheduler } from "./run-scheduler";
+import { RunSchedulingWakeup } from "./run-scheduling-wakeup";
 
 import {
   InferenceId,
@@ -986,6 +989,643 @@ describe("SessionState control loop - recovery and queue policy", () => {
         payload: { error: { message: "provider failed" } },
       },
     });
+  });
+
+  it("caps consecutive startup recoveries, cancels unconsumed inputs, and preserves unrelated queued work", async () => {
+    const commandId = CommandId.make(COMMAND_ID);
+    const queuedOtherCommandId = CommandId.make(SECOND_COMMAND_ID);
+    const steerCommandId = CommandId.make(generatedId(401));
+    const legacySteerCommandId = CommandId.make(generatedId(402));
+    const userMessageId = MessageId.make(USER_MESSAGE_ID);
+    const queuedOtherMessageId = MessageId.make(generatedId(403));
+    const steerMessageId = MessageId.make(generatedId(404));
+    const legacySteerMessageId = MessageId.make(generatedId(405));
+    const run1 = RunId.make(RUN_ID);
+    const run2 = RunId.make(generatedId(410));
+    const run3 = RunId.make(generatedId(411));
+    const run4 = RunId.make(generatedId(412));
+
+    // With maxConsecutiveRecoveries = 3:
+    // - After 2 prior recoveries (consecutiveRecoveries = 2 = max - 1), startup recovery still continues.
+    const belowLimitProgram = Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* EventFactory;
+        const sessionState = yield* SessionState;
+        const durableStore = yield* EDASessionStore;
+        yield* sessionState.appendDurableBatch([
+          yield* events.commandAdmitted({ command }),
+          yield* events.userMessageSubmitted({
+            commandId,
+            messageId: userMessageId,
+            disposition: "queue",
+            content: command.content,
+          }),
+          yield* events.commandStarted({ commandId }),
+          yield* events.runStarted({ runId: run1, commandIds: [commandId], modelSelection }),
+          yield* events.runFailed({
+            runId: run1,
+            error: FailurePayload.make({
+              message: "run interrupted: runtime restarted before lifecycle completed",
+              code: "run.interrupted",
+              details: { runId: run1, recoverable: true },
+            }),
+          }),
+          yield* events.runStarted({ runId: run2, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run1, replacementRunId: run2 },
+          }),
+          yield* events.runFailed({
+            runId: run2,
+            error: FailurePayload.make({
+              message: "run interrupted: runtime restarted before lifecycle completed",
+              code: "run.interrupted",
+              details: { runId: run2, recoverable: true },
+            }),
+          }),
+          yield* events.runStarted({ runId: run3, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run2, replacementRunId: run3 },
+          }),
+        ]);
+
+        yield* sessionState.start({ modelSelection });
+        return yield* waitForCommitted(durableStore, hasCommandCompleted(commandId));
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          maxConsecutiveRecoveries: 3,
+          parts: Stream.make(
+            Response.makePart("text-delta", { id: "t1", delta: "recovered!" }),
+            Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+          ),
+        }),
+      ),
+    );
+
+    const belowLimitCommitted = await Effect.runPromise(belowLimitProgram);
+    expect(belowLimitCommitted.some((e) => e.event.type === "CommandCompleted")).toBe(true);
+    expect(
+      belowLimitCommitted.some(
+        (e) =>
+          e.event.type === "RunFailed" && e.event.payload.error.code === "run.recovery_exhausted",
+      ),
+    ).toBe(false);
+
+    // - At 3 prior recoveries (consecutiveRecoveries = 3 = max), startup recovery fails terminally.
+    const steerCommand = new SubmitMessageCommand({
+      commandId: steerCommandId,
+      disposition: "steer",
+      content: [Prompt.textPart({ text: "pending steer" })],
+    });
+    const atLimitProgram = Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* EventFactory;
+        const sessionState = yield* SessionState;
+        const durableStore = yield* EDASessionStore;
+        yield* sessionState.appendDurableBatch([
+          yield* events.commandAdmitted({ command }),
+          yield* events.userMessageSubmitted({
+            commandId,
+            messageId: userMessageId,
+            disposition: "queue",
+            content: command.content,
+          }),
+          yield* events.commandStarted({ commandId }),
+          yield* events.runStarted({ runId: run1, commandIds: [commandId], modelSelection }),
+          yield* events.runFailed({
+            runId: run1,
+            error: FailurePayload.make({
+              message: "run interrupted: runtime restarted before lifecycle completed",
+              code: "run.interrupted",
+              details: { runId: run1, recoverable: true },
+            }),
+          }),
+          yield* events.runStarted({ runId: run2, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run1, replacementRunId: run2 },
+          }),
+          yield* events.runFailed({
+            runId: run2,
+            error: FailurePayload.make({
+              message: "run interrupted: runtime restarted before lifecycle completed",
+              code: "run.interrupted",
+              details: { runId: run2, recoverable: true },
+            }),
+          }),
+          yield* events.runStarted({ runId: run3, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run2, replacementRunId: run3 },
+          }),
+          yield* events.runFailed({
+            runId: run3,
+            error: FailurePayload.make({
+              message: "run interrupted: runtime restarted before lifecycle completed",
+              code: "run.interrupted",
+              details: { runId: run3, recoverable: true },
+            }),
+          }),
+          yield* events.runStarted({ runId: run4, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run3, replacementRunId: run4 },
+          }),
+          // Completed steer command whose steer message is still unconsumed on the exhausted run
+          yield* events.commandAdmitted({ command: steerCommand }),
+          yield* events.userMessageSubmitted({
+            commandId: steerCommandId,
+            messageId: steerMessageId,
+            disposition: "steer",
+            content: steerCommand.content,
+          }),
+          yield* events.commandStarted({ commandId: steerCommandId }),
+          yield* events.commandCompleted({ commandId: steerCommandId }),
+          // Legacy steer targeting the exhausted run
+          yield* events.steeringMessageQueued({
+            commandId: legacySteerCommandId,
+            messageId: legacySteerMessageId,
+            runId: run4,
+            content: [Prompt.textPart({ text: "legacy steer" })],
+          }),
+          // Unrelated queued command that must stay untouched and execute cleanly afterward
+          yield* events.commandAdmitted({ command: secondCommand }),
+          yield* events.userMessageSubmitted({
+            commandId: queuedOtherCommandId,
+            messageId: queuedOtherMessageId,
+            disposition: "queue",
+            content: secondCommand.content,
+          }),
+        ]);
+
+        yield* sessionState.start({ modelSelection });
+        const committed = yield* waitForCommitted(
+          durableStore,
+          hasCommandCompleted(queuedOtherCommandId),
+        );
+        const snapshot = yield* sessionState.snapshot();
+        return { committed, snapshot };
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          maxConsecutiveRecoveries: 3,
+          parts: Stream.make(
+            Response.makePart("text-delta", { id: "t2", delta: "second ok" }),
+            Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+          ),
+        }),
+      ),
+    );
+
+    const { committed: atLimitCommitted, snapshot } = await Effect.runPromise(atLimitProgram);
+    const exhaustedRunFailed = atLimitCommitted.find(
+      (e) => e.event.type === "RunFailed" && e.event.payload.runId === run4,
+    );
+    expect(exhaustedRunFailed).toMatchObject({
+      event: {
+        type: "RunFailed",
+        payload: {
+          runId: run4,
+          error: {
+            code: "run.recovery_exhausted",
+            details: {
+              runId: run4,
+              reason: "runtime restarted before lifecycle completed",
+              recoverable: false,
+              consecutiveRecoveries: 3,
+            },
+          },
+        },
+      },
+    });
+    const exhaustedCommandFailed = atLimitCommitted.find(
+      (e) => e.event.type === "CommandFailed" && e.event.payload.commandId === commandId,
+    );
+    expect(exhaustedCommandFailed).toMatchObject({
+      event: {
+        type: "CommandFailed",
+        payload: {
+          commandId,
+          error: {
+            code: "run.recovery_exhausted",
+            details: {
+              runId: run4,
+              reason: "runtime restarted before lifecycle completed",
+              recoverable: false,
+              consecutiveRecoveries: 3,
+            },
+          },
+        },
+      },
+    });
+    expect(
+      atLimitCommitted.some(
+        (e) => e.event.type === "CommandCancelled" && e.event.payload.commandId === commandId,
+      ),
+    ).toBe(false);
+    // Unconsumed inputs (user + modern steer + legacy steer) were cancelled
+    expect(
+      atLimitCommitted.some(
+        (e) =>
+          e.event.type === "UserMessageCancelled" && e.event.payload.messageId === userMessageId,
+      ),
+    ).toBe(true);
+    expect(
+      atLimitCommitted.some(
+        (e) =>
+          e.event.type === "UserMessageCancelled" && e.event.payload.messageId === steerMessageId,
+      ),
+    ).toBe(true);
+    expect(
+      atLimitCommitted.some(
+        (e) =>
+          e.event.type === "SteeringMessageCancelled" &&
+          e.event.payload.messageId === legacySteerMessageId,
+      ),
+    ).toBe(true);
+    // RecoveryCompleted emitted without continuation
+    const terminalRecoveryCompleted = atLimitCommitted
+      .filter((e) => e.event.type === "RecoveryCompleted")
+      .at(-1);
+    expect(
+      terminalRecoveryCompleted?.event.type === "RecoveryCompleted" &&
+        terminalRecoveryCompleted.event.payload.continuation,
+    ).toBeUndefined();
+    // Unrelated queued command ran cleanly and completed; no orphan pending messages remain
+    expect(snapshot.commandQueues.pendingQueue).toEqual([]);
+    expect(snapshot.commandQueues.pendingSteers).toEqual([]);
+    expect(isSessionRecoveryPlanEmpty(planSessionRecovery(snapshot))).toBe(true);
+  });
+
+  it("resets consecutive recovery count on TurnCompleted or ToolCallCompleted, but NOT on AssistantMessageCommitted alone", async () => {
+    const commandId = CommandId.make(COMMAND_ID);
+    const run1 = RunId.make(RUN_ID);
+    const run2 = RunId.make(generatedId(420));
+    const run3 = RunId.make(generatedId(421));
+    const turn1 = TurnId.make(TURN_ID);
+    const turn2 = TurnId.make(generatedId(422));
+    const inference1 = InferenceId.make(INFERENCE_ID);
+    const inference2 = InferenceId.make(generatedId(423));
+    const tool1 = ToolCallId.make(TOOL_CALL_ID);
+    const tool2 = ToolCallId.make(generatedId(424));
+
+    // Case 1: AssistantMessageCommitted + ToolCallCreated before crash does NOT reset counter -> exhausts at cap 2
+    const assistantOnlyProgram = Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* EventFactory;
+        const sessionState = yield* SessionState;
+        const durableStore = yield* EDASessionStore;
+        yield* sessionState.appendDurableBatch([
+          yield* events.commandAdmitted({ command }),
+          yield* events.commandStarted({ commandId }),
+          yield* events.userMessageCommitted({
+            commandId,
+            messageId: MessageId.make(USER_MESSAGE_ID),
+            content: command.content,
+          }),
+          yield* events.runStarted({ runId: run1, commandIds: [commandId], modelSelection }),
+          yield* events.runFailed({
+            runId: run1,
+            error: FailurePayload.make({ message: "interrupted", code: "run.interrupted" }),
+          }),
+          yield* events.runStarted({ runId: run2, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run1, replacementRunId: run2 },
+          }),
+          yield* events.turnStarted({ runId: run2, turnId: turn1 }),
+          yield* events.inferenceStarted({ runId: run2, turnId: turn1, inferenceId: inference1 }),
+          yield* events.assistantMessageCommitted({
+            messageId: MessageId.make(ASSISTANT_MESSAGE_ID),
+            runId: run2,
+            turnId: turn1,
+            inferenceId: inference1,
+            promptParts: [
+              Prompt.toolCallPart({
+                id: ProviderPartId.make("tc-oom-1"),
+                name: ToolName.make("noop"),
+                params: {},
+                providerExecuted: false,
+              }),
+            ],
+          }),
+          yield* events.toolCallCreated({
+            runId: run2,
+            turnId: turn1,
+            inferenceId: inference1,
+            toolCallId: tool1,
+            promptPart: Prompt.toolCallPart({
+              id: ProviderPartId.make("tc-oom-1"),
+              name: ToolName.make("noop"),
+              params: {},
+              providerExecuted: false,
+            }),
+          }),
+          yield* events.inferenceCompleted({ runId: run2, turnId: turn1, inferenceId: inference1 }),
+          yield* events.toolCallStarted({ toolCallId: tool1 }),
+          // OOM crash #2 -> recovery #2 starts run3
+          yield* events.toolCallFailed({
+            toolCallId: tool1,
+            error: FailurePayload.make({ message: "interrupted", code: "tool.interrupted" }),
+            promptPart: Prompt.toolResultPart({
+              id: ProviderPartId.make("tc-oom-1"),
+              name: ToolName.make("noop"),
+              isFailure: true,
+              providerExecuted: false,
+              result: { message: "interrupted" },
+            }),
+          }),
+          yield* events.turnFailed({
+            runId: run2,
+            turnId: turn1,
+            error: FailurePayload.make({ message: "interrupted", code: "turn.interrupted" }),
+          }),
+          yield* events.runFailed({
+            runId: run2,
+            error: FailurePayload.make({ message: "interrupted", code: "run.interrupted" }),
+          }),
+          yield* events.runStarted({ runId: run3, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run2, replacementRunId: run3 },
+          }),
+          // run3 also emits AssistantMessageCommitted + ToolCallCreated and OOMs before tool finishes
+          yield* events.turnStarted({ runId: run3, turnId: turn2 }),
+          yield* events.inferenceStarted({ runId: run3, turnId: turn2, inferenceId: inference2 }),
+          yield* events.assistantMessageCommitted({
+            messageId: MessageId.make(generatedId(425)),
+            runId: run3,
+            turnId: turn2,
+            inferenceId: inference2,
+            promptParts: [
+              Prompt.toolCallPart({
+                id: ProviderPartId.make("tc-oom-2"),
+                name: ToolName.make("noop"),
+                params: {},
+                providerExecuted: false,
+              }),
+            ],
+          }),
+          yield* events.toolCallCreated({
+            runId: run3,
+            turnId: turn2,
+            inferenceId: inference2,
+            toolCallId: tool2,
+            promptPart: Prompt.toolCallPart({
+              id: ProviderPartId.make("tc-oom-2"),
+              name: ToolName.make("noop"),
+              params: {},
+              providerExecuted: false,
+            }),
+          }),
+          yield* events.inferenceCompleted({ runId: run3, turnId: turn2, inferenceId: inference2 }),
+          yield* events.toolCallStarted({ toolCallId: tool2 }),
+        ]);
+
+        yield* sessionState.start({ modelSelection });
+        return yield* waitForCommitted(durableStore, hasEventType("CommandFailed"));
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          maxConsecutiveRecoveries: 2,
+          toolSchemas: new Map([["noop", NoopParams]]),
+        }),
+      ),
+    );
+
+    const assistantOnlyCommitted = await Effect.runPromise(assistantOnlyProgram);
+    expect(
+      assistantOnlyCommitted.find(
+        (e) => e.event.type === "RunFailed" && e.event.payload.runId === run3,
+      ),
+    ).toMatchObject({
+      event: { payload: { error: { code: "run.recovery_exhausted" } } },
+    });
+
+    // Case 2: ToolCallCompleted resets counter -> recovery succeeds even when maxConsecutiveRecoveries = 1
+    const toolProgressProgram = Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* EventFactory;
+        const sessionState = yield* SessionState;
+        const durableStore = yield* EDASessionStore;
+        yield* sessionState.appendDurableBatch([
+          yield* events.commandAdmitted({ command }),
+          yield* events.commandStarted({ commandId }),
+          yield* events.userMessageCommitted({
+            commandId,
+            messageId: MessageId.make(USER_MESSAGE_ID),
+            content: command.content,
+          }),
+          yield* events.runStarted({ runId: run1, commandIds: [commandId], modelSelection }),
+          yield* events.runFailed({
+            runId: run1,
+            error: FailurePayload.make({ message: "interrupted", code: "run.interrupted" }),
+          }),
+          yield* events.runStarted({ runId: run2, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run1, replacementRunId: run2 },
+          }),
+          yield* events.turnStarted({ runId: run2, turnId: turn1 }),
+          yield* events.inferenceStarted({ runId: run2, turnId: turn1, inferenceId: inference1 }),
+          yield* events.toolCallCreated({
+            runId: run2,
+            turnId: turn1,
+            inferenceId: inference1,
+            toolCallId: tool1,
+            promptPart: Prompt.toolCallPart({
+              id: ProviderPartId.make("tc-ok"),
+              name: ToolName.make("noop"),
+              params: {},
+              providerExecuted: false,
+            }),
+          }),
+          yield* events.inferenceCompleted({ runId: run2, turnId: turn1, inferenceId: inference1 }),
+          yield* events.toolCallStarted({ toolCallId: tool1 }),
+          yield* events.toolCallCompleted({
+            toolCallId: tool1,
+            promptPart: Prompt.toolResultPart({
+              id: ProviderPartId.make("tc-ok"),
+              name: ToolName.make("noop"),
+              isFailure: false,
+              providerExecuted: false,
+              result: { ok: true },
+            }),
+          }),
+        ]);
+
+        yield* sessionState.start({ modelSelection });
+        return yield* waitForCommitted(durableStore, hasCommandCompleted(commandId));
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          maxConsecutiveRecoveries: 1,
+          toolSchemas: new Map([["noop", NoopParams]]),
+          parts: Stream.make(
+            Response.makePart("text-delta", { id: "t-ok", delta: "done" }),
+            Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+          ),
+        }),
+      ),
+    );
+
+    const toolProgressCommitted = await Effect.runPromise(toolProgressProgram);
+    expect(toolProgressCommitted.some((e) => e.event.type === "CommandCompleted")).toBe(true);
+  });
+
+  it("completes an answered run even when consecutiveRecoveries is at maxConsecutiveRecoveries", async () => {
+    const commandId = CommandId.make(COMMAND_ID);
+    const run1 = RunId.make(RUN_ID);
+    const run2 = RunId.make(generatedId(430));
+    const turnId = TurnId.make(TURN_ID);
+    const inferenceId = InferenceId.make(INFERENCE_ID);
+
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* EventFactory;
+        const sessionState = yield* SessionState;
+        const durableStore = yield* EDASessionStore;
+        yield* sessionState.appendDurableBatch([
+          yield* events.commandAdmitted({ command }),
+          yield* events.commandStarted({ commandId }),
+          yield* events.userMessageCommitted({
+            commandId,
+            messageId: MessageId.make(USER_MESSAGE_ID),
+            content: command.content,
+          }),
+          yield* events.runStarted({ runId: run1, commandIds: [commandId], modelSelection }),
+          yield* events.runFailed({
+            runId: run1,
+            error: FailurePayload.make({ message: "interrupted", code: "run.interrupted" }),
+          }),
+          yield* events.runStarted({ runId: run2, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run1, replacementRunId: run2 },
+          }),
+          // run2 already finished inference and committed final answer, crashed before TurnCompleted/RunCompleted
+          yield* events.turnStarted({ runId: run2, turnId }),
+          yield* events.inferenceStarted({ runId: run2, turnId, inferenceId }),
+          yield* events.assistantMessageCommitted({
+            messageId: MessageId.make(ASSISTANT_MESSAGE_ID),
+            runId: run2,
+            turnId,
+            inferenceId,
+            promptParts: [Prompt.textPart({ text: "final answer" })],
+          }),
+          yield* events.inferenceCompleted({
+            runId: run2,
+            turnId,
+            inferenceId,
+            usage: { inputTokens: 10, outputTokens: 5 },
+          }),
+        ]);
+
+        yield* sessionState.start({ modelSelection });
+        return yield* waitForCommitted(durableStore, hasCommandCompleted(commandId));
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          maxConsecutiveRecoveries: 1,
+        }),
+      ),
+    );
+
+    const committed = await Effect.runPromise(program);
+    expect(
+      committed.some((e) => e.event.type === "RunCompleted" && e.event.payload.runId === run2),
+    ).toBe(true);
+    expect(committed.some((e) => e.event.type === "CommandCompleted")).toBe(true);
+    expect(
+      committed.some(
+        (e) =>
+          e.event.type === "RunFailed" && e.event.payload.error.code === "run.recovery_exhausted",
+      ),
+    ).toBe(false);
+  });
+
+  it("does not increment consecutiveRecoveries on a pre-grant crash under RunScheduler.Deferred", async () => {
+    const commandId = CommandId.make(COMMAND_ID);
+    const run1 = RunId.make(RUN_ID);
+    const deferredScheduler = RunScheduler.Deferred({
+      requestRun: () => Effect.void,
+    });
+    const wakeupLayer = Layer.succeed(RunSchedulingWakeup, {
+      setPending: () => Effect.void,
+    });
+
+    // First restart: fails run1 and creates a deferred Recovery scheduling request (no continuation yet)
+    const firstRestart = Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* EventFactory;
+        const sessionState = yield* SessionState;
+        const durableStore = yield* EDASessionStore;
+        yield* sessionState.appendDurableBatch([
+          yield* events.commandAdmitted({ command }),
+          yield* events.commandStarted({ commandId }),
+          yield* events.userMessageCommitted({
+            commandId,
+            messageId: MessageId.make(USER_MESSAGE_ID),
+            content: command.content,
+          }),
+          yield* events.runStarted({ runId: run1, commandIds: [commandId], modelSelection }),
+        ]);
+        yield* sessionState.start({ modelSelection });
+        const committed = yield* collectCommitted(durableStore);
+        const snapshot = yield* sessionState.snapshot();
+        return { committed, snapshot };
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          runSchedulerLayer: deferredScheduler,
+          runSchedulingWakeupLayer: wakeupLayer,
+          maxConsecutiveRecoveries: 1,
+        }),
+      ),
+    );
+
+    const first = await Effect.runPromise(firstRestart);
+    expect(first.snapshot.runSchedulingRequest?.work._tag).toBe("Recovery");
+    expect(first.snapshot.commands.get(commandId)?.consecutiveRecoveries).toBeUndefined();
+
+    // Second restart BEFORE grantRun: must leave consecutiveRecoveries unchanged and request intact
+    const preGrantRestart = Effect.scoped(
+      Effect.gen(function* () {
+        const sessionState = yield* SessionState;
+        yield* sessionState.start({ modelSelection });
+        return yield* sessionState.snapshot();
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          seedEvents: first.committed.map((entry) => entry.event),
+          runSchedulerLayer: deferredScheduler,
+          runSchedulingWakeupLayer: wakeupLayer,
+          maxConsecutiveRecoveries: 1,
+        }),
+      ),
+    );
+
+    const afterPreGrantRestart = await Effect.runPromise(preGrantRestart);
+    expect(afterPreGrantRestart.runSchedulingRequest?.requestId).toBe(
+      first.snapshot.runSchedulingRequest?.requestId,
+    );
+    expect(afterPreGrantRestart.commands.get(commandId)?.consecutiveRecoveries).toBeUndefined();
   });
 });
 

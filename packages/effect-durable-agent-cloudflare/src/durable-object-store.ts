@@ -174,6 +174,7 @@ const durableObjectBuilderFailuresSchemaVersion = 3;
 const durableObjectDedupeKeySchemaVersion = 4;
 
 export const durableObjectEventKeysAndChunksSchemaVersion = 5;
+export const durableObjectReducerCheckpointChunksSchemaVersion = 6;
 export const durableObjectEventChunkThresholdBytes = 1_000_000;
 export const durableObjectEventLogicalCapBytes = maxAppEventBytes;
 // JSON.stringify never emits leading whitespace. Even an app fact shaped exactly
@@ -182,19 +183,18 @@ const chunkPrefix = '\n{"$edaChunkedPayload":1,"chunks":';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
-const encodeFact = (
+const encodeChunkedJson = (
   value: unknown,
+  column: string,
   meta?: { readonly runId?: string; readonly toolName?: string },
-) => {
+): { readonly json: string; readonly chunks?: ReadonlyArray<string> } => {
   const json = JSON.stringify(value);
-  if (json === undefined) throw new Error("_eda_event_log.fact_json is not JSON serializable");
-  if (json.length <= durableObjectEventChunkThresholdBytes / 3) return { factJson: json };
+  if (json === undefined) throw new Error(`${column} is not JSON serializable`);
+  if (json.length <= durableObjectEventChunkThresholdBytes / 3) return { json };
   const bytes = encoder.encode(json);
-  if (bytes.length <= durableObjectEventChunkThresholdBytes) return { factJson: json };
+  if (bytes.length <= durableObjectEventChunkThresholdBytes) return { json };
   if (bytes.length > durableObjectEventLogicalCapBytes)
-    throw new Error(
-      `_eda_event_log.fact_json exceeds hard cap of ${durableObjectEventLogicalCapBytes} bytes`,
-    );
+    throw new Error(`${column} exceeds hard cap of ${durableObjectEventLogicalCapBytes} bytes`);
   const chunks: string[] = [];
   for (let start = 0; start < bytes.length;) {
     let end = Math.min(bytes.length, start + durableObjectEventChunkThresholdBytes);
@@ -205,7 +205,43 @@ const encodeFact = (
   const header: Record<string, unknown> = { $edaChunkedPayload: 1, chunks: chunks.length };
   if (meta?.runId !== undefined) header["runId"] = meta.runId;
   if (meta?.toolName !== undefined) header["toolName"] = meta.toolName;
-  return { factJson: `\n${JSON.stringify(header)}`, chunks };
+  return { json: `\n${JSON.stringify(header)}`, chunks };
+};
+
+const parseChunkCount = (payloadJson: string): number => {
+  const header: unknown = JSON.parse(payloadJson);
+  return typeof header === "object" &&
+    header !== null &&
+    "chunks" in header &&
+    typeof header.chunks === "number"
+    ? header.chunks
+    : 0;
+};
+
+const reassembleChunks = (
+  count: number,
+  chunks: ReadonlyArray<{ readonly chunk_index: number; readonly chunk_text: string }>,
+  description: string,
+): string => {
+  if (
+    !Number.isInteger(count) ||
+    count <= 0 ||
+    chunks.length !== count ||
+    chunks.some((chunk, i) => chunk.chunk_index !== i)
+  ) {
+    throw new Error(`Incomplete ${description}`);
+  }
+  return chunks.map((chunk) => chunk.chunk_text).join("");
+};
+
+const encodeFact = (
+  value: unknown,
+  meta?: { readonly runId?: string; readonly toolName?: string },
+) => {
+  const encoded = encodeChunkedJson(value, "_eda_event_log.fact_json", meta);
+  return encoded.chunks === undefined
+    ? { factJson: encoded.json }
+    : { factJson: encoded.json, chunks: encoded.chunks };
 };
 
 const storedFact = (
@@ -213,23 +249,29 @@ const storedFact = (
   row: Pick<DurableObjectEventRow, "seq" | "fact_json">,
 ): string => {
   if (!row.fact_json.startsWith(chunkPrefix)) return row.fact_json;
-  const header: unknown = JSON.parse(row.fact_json);
-  const count =
-    typeof header === "object" &&
-    header !== null &&
-    "chunks" in header &&
-    typeof header.chunks === "number"
-      ? header.chunks
-      : 0;
+  const count = parseChunkCount(row.fact_json);
   const chunks = sql
     .exec<{ chunk_index: number; chunk_text: string }>(
       "SELECT chunk_index, chunk_text FROM _eda_event_payload_chunks WHERE seq = ? ORDER BY chunk_index",
       row.seq,
     )
     .toArray();
-  if (count <= 0 || chunks.length !== count || chunks.some((chunk, i) => chunk.chunk_index !== i))
-    throw new Error(`Incomplete event payload at seq ${row.seq}`);
-  return chunks.map((chunk) => chunk.chunk_text).join("");
+  return reassembleChunks(count, chunks, `event payload at seq ${row.seq}`);
+};
+
+const storedReducerCheckpointPayload = (
+  sql: DurableObjectSqlStorage,
+  row: Pick<DurableObjectReducerCheckpointRow, "reducer_name" | "payload_json">,
+): string => {
+  if (!row.payload_json.startsWith(chunkPrefix)) return row.payload_json;
+  const count = parseChunkCount(row.payload_json);
+  const chunks = sql
+    .exec<{ chunk_index: number; chunk_text: string }>(
+      "SELECT chunk_index, chunk_text FROM _eda_reducer_checkpoint_chunks WHERE reducer_name = ? ORDER BY chunk_index",
+      row.reducer_name,
+    )
+    .toArray();
+  return reassembleChunks(count, chunks, `reducer checkpoint payload for ${row.reducer_name}`);
 };
 
 const readToolCreation = (sql: DurableObjectSqlStorage, id: string) => {
@@ -504,6 +546,21 @@ const migrateDurableObjectSessionStore = (storage: DurableObjectSessionStorage) 
         }
         if (currentVersion < durableObjectEventKeysAndChunksSchemaVersion)
           migrateEventKeysAndChunks(sql);
+
+        if (currentVersion < durableObjectReducerCheckpointChunksSchemaVersion) {
+          sql.exec(`
+            CREATE TABLE IF NOT EXISTS _eda_reducer_checkpoint_chunks (
+              reducer_name TEXT NOT NULL,
+              chunk_index INTEGER NOT NULL,
+              chunk_text TEXT NOT NULL,
+              PRIMARY KEY(reducer_name, chunk_index)
+            ) WITHOUT ROWID
+          `);
+          sql.exec(
+            "INSERT INTO _eda_schema_migrations (id) VALUES (?)",
+            durableObjectReducerCheckpointChunksSchemaVersion,
+          );
+        }
       }),
     catch: (error) => durableStoreError("migrating DurableObjectSessionStore", error),
   });
@@ -767,7 +824,7 @@ const makeDurableObjectSessionStore = (
       }),
     saveReducerCheckpoint: (checkpoint) =>
       Effect.try({
-        try: () => writeReducerCheckpoint(sql, checkpoint),
+        try: () => storage.transactionSync(() => writeReducerCheckpoint(sql, checkpoint)),
         catch: (error) =>
           durableStoreError(
             `saving DurableObjectSessionStore reducer checkpoint ${checkpoint.name}`,
@@ -1042,7 +1099,7 @@ const readReducerCheckpoint = (
         name: row.reducer_name,
         schemaVersion: row.schema_version,
         throughSeq: SequenceNumber.make(row.through_seq),
-        payload: JSON.parse(row.payload_json),
+        payload: JSON.parse(storedReducerCheckpointPayload(sql, row)),
         updatedAtMs: row.updated_at_ms,
       };
 };
@@ -1051,6 +1108,7 @@ const writeReducerCheckpoint = (
   sql: DurableObjectSqlStorage,
   checkpoint: SaveReducerCheckpointInput,
 ): void => {
+  const encoded = encodeChunkedJson(checkpoint.payload, "_eda_reducer_checkpoints.payload_json");
   sql.exec(
     `
       INSERT INTO _eda_reducer_checkpoints (
@@ -1069,8 +1127,17 @@ const writeReducerCheckpoint = (
     checkpoint.name,
     checkpoint.schemaVersion,
     checkpoint.throughSeq,
-    stringifyJsonForColumn(checkpoint.payload, "_eda_reducer_checkpoints.payload_json"),
+    encoded.json,
     checkpoint.updatedAtMs,
+  );
+  sql.exec("DELETE FROM _eda_reducer_checkpoint_chunks WHERE reducer_name = ?", checkpoint.name);
+  encoded.chunks?.forEach((chunk, i) =>
+    sql.exec(
+      "INSERT INTO _eda_reducer_checkpoint_chunks (reducer_name, chunk_index, chunk_text) VALUES (?, ?, ?)",
+      checkpoint.name,
+      i,
+      chunk,
+    ),
   );
 };
 

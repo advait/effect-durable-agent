@@ -54,6 +54,8 @@ export interface EDADurableObjectRuntimeLayerOptions extends EDAMiddlewareOption
   readonly compactionExecutorLayer?: Layer.Layer<CompactionExecutor>;
   readonly compactionPolicyLayer?: Layer.Layer<CompactionPolicy>;
   readonly keepAlive?: DurableObjectKeepAlive;
+  /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
+  readonly maxConsecutiveRecoveries?: number;
   readonly modelResolverLayer: Layer.Layer<ModelResolver>;
   readonly promptProjectorLayer?: Layer.Layer<EDAPromptProjector>;
   readonly runSchedulerLayer?: Layer.Layer<RunScheduler>;
@@ -80,6 +82,7 @@ export const makeEDADurableObjectRuntimeLayer = ({
   compactionExecutorLayer,
   compactionPolicyLayer,
   keepAlive,
+  maxConsecutiveRecoveries,
   modelResolverLayer,
   promptProjectorLayer,
   reducers,
@@ -106,6 +109,7 @@ export const makeEDADurableObjectRuntimeLayer = ({
     compactionExecutorLayer,
     compactionPolicyLayer,
     keepAliveLayer,
+    maxConsecutiveRecoveries,
     modelResolverLayer,
     promptProjectorLayer,
     runSchedulerLayer,

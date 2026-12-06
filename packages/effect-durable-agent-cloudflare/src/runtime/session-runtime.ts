@@ -114,6 +114,8 @@ export interface EDASessionRuntimeOptions extends EDAMiddlewareOptions {
   readonly compactionExecutorLayer?: Layer.Layer<CompactionExecutor>;
   readonly compactionPolicyLayer?: Layer.Layer<CompactionPolicy>;
   readonly keepAlive?: DurableObjectKeepAlive;
+  /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
+  readonly maxConsecutiveRecoveries?: number;
   readonly modelResolverLayer: Layer.Layer<ModelResolver>;
   readonly promptProjectorLayer?: Layer.Layer<EDAPromptProjector>;
   readonly runSchedulerLayer?: Layer.Layer<RunScheduler>;
@@ -352,6 +354,7 @@ export class EDASessionRuntime {
         compactionExecutorLayer: this.options.compactionExecutorLayer,
         compactionPolicyLayer: this.options.compactionPolicyLayer,
         keepAlive: this.keepAlive,
+        maxConsecutiveRecoveries: this.options.maxConsecutiveRecoveries,
         modelResolverLayer: this.options.modelResolverLayer,
         promptProjectorLayer: this.options.promptProjectorLayer,
         reducers: this.options.reducers,
