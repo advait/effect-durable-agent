@@ -449,9 +449,11 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
       const runnerScope = yield* Scope.fork(scope);
       const inbox = yield* makeSinkInbox(initialHead).pipe(Scope.provide(runnerScope));
       deliveries.push({ sink, inbox });
+      let sharedProjectionConsumed = false;
       const ensureProjection = Effect.fnUntraced(function* () {
         const existing = yield* Ref.get(state);
         if (existing !== undefined) return existing;
+        sharedProjectionConsumed = true;
         const shareCount = deferredByCursor.get(cursor) ?? 1;
         let hydrated: SinkProjection;
         if (shareCount <= 1) {
@@ -688,6 +690,18 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
             Effect.gen(function* () {
               const i = deliveries.findIndex((d) => d.inbox === inbox);
               if (i >= 0) deliveries.splice(i, 1);
+              if (
+                sink.state !== "none" &&
+                cursor > 0 &&
+                cursor < initialHead &&
+                !sharedProjectionConsumed
+              ) {
+                const pending = sharedHydrations.get(cursor);
+                if (pending !== undefined) {
+                  pending.remaining -= 1;
+                  if (pending.remaining <= 0) sharedHydrations.delete(cursor);
+                }
+              }
               yield* Scope.close(runnerScope, Exit.void);
             }),
           ),

@@ -65,7 +65,11 @@ export interface EDAWatchdogRecycleEvent {
 
 /** Configuration for the warm-runtime Watchdog on `EDASessionRuntime`. */
 export interface EDASessionWatchdogOptions {
-  /** Consecutive alarms with open work and zero durable progress before recycle. Default `3`. */
+  /**
+   * Opt-in consecutive alarms with open work and zero durable progress before recycle.
+   * Disabled when omitted so long provider waits (including 125 s gateway timeouts) and
+   * long-running tools are never interrupted unless a host explicitly chooses a threshold.
+   */
   readonly maxConsecutiveNoProgress?: number;
   /** Minimum milliseconds between recycles to prevent thrashing. Default `60_000`. */
   readonly minRecycleIntervalMs?: number;
@@ -212,32 +216,34 @@ export class EDASessionRuntime {
       const state = await this.get(resolved);
       try {
         const { state: snapshot } = await this.run(resolved, (runtime) => runtime.snapshot());
-        if (this.state !== state) return;
-        const active =
-          this.keepAlive.hasPendingWork ||
-          snapshot.commandQueues.pendingCommands.length > 0 ||
-          (snapshot.runSchedulingRequest !== undefined &&
-            snapshot.runSchedulingRequest.deliveredSeq === undefined) ||
-          Object.values(classifyRecoverableWork(snapshot)).some((records) => records.length > 0);
-        this.consecutiveNoProgress =
-          active && state === warm && snapshot.lastSeq === this.lastSeq
-            ? this.consecutiveNoProgress + 1
-            : 0;
-        this.lastSeq = snapshot.lastSeq;
-        const now = (this.options.watchdog?.now ?? Date.now)();
-        if (
-          active &&
-          this.consecutiveNoProgress >=
-            Math.max(1, this.options.watchdog?.maxConsecutiveNoProgress ?? 3) &&
-          now - this.lastRecycleAt >= (this.options.watchdog?.minRecycleIntervalMs ?? 60_000)
-        ) {
-          // Rearm before releasing this generation's last lease so SQLite recovery gets a wake.
-          await this.keepAlive.runWhileActive(() =>
-            this.invalidate(state, "No durable progress across alarms", "no-progress"),
-          );
-          return;
+        if (this.state === state) {
+          const active =
+            this.keepAlive.hasPendingWork ||
+            snapshot.commandQueues.pendingCommands.length > 0 ||
+            (snapshot.runSchedulingRequest !== undefined &&
+              snapshot.runSchedulingRequest.deliveredSeq === undefined) ||
+            Object.values(classifyRecoverableWork(snapshot)).some((records) => records.length > 0);
+          this.consecutiveNoProgress =
+            active && state === warm && snapshot.lastSeq === this.lastSeq
+              ? this.consecutiveNoProgress + 1
+              : 0;
+          this.lastSeq = snapshot.lastSeq;
+          const noProgressLimit = this.options.watchdog?.maxConsecutiveNoProgress;
+          const now = (this.options.watchdog?.now ?? Date.now)();
+          if (
+            noProgressLimit !== undefined &&
+            active &&
+            this.consecutiveNoProgress >= Math.max(1, noProgressLimit) &&
+            now - this.lastRecycleAt >= (this.options.watchdog?.minRecycleIntervalMs ?? 60_000)
+          ) {
+            // Rearm before releasing this generation's last lease so SQLite recovery gets a wake.
+            await this.keepAlive.runWhileActive(() =>
+              this.invalidate(state, "No durable progress across alarms", "no-progress"),
+            );
+            return;
+          }
+          await this.run(resolved, (runtime) => runtime.retryRunSchedulingDelivery());
         }
-        await this.run(resolved, (runtime) => runtime.retryRunSchedulingDelivery());
       } catch (error) {
         await this.invalidate(state, String(error), "fatal-error");
         throw error;
@@ -286,8 +292,20 @@ export class EDASessionRuntime {
     this.lastRecycleAt = (this.options.watchdog?.now ?? Date.now)();
     this.consecutiveNoProgress = 0;
     this.generation++;
-    this.options.watchdog?.onRecycle?.(event);
+    // Start disposal before calling user observers so an observer failure never leaves
+    // the broken runtime installed or masks the original fatal cause.
     const disposal = this.dispose();
+    try {
+      this.options.watchdog?.onRecycle?.(event);
+    } catch (observerError) {
+      await Effect.runPromise(
+        Effect.logWarning("EDA watchdog onRecycle observer threw", {
+          sessionId: state.sessionId,
+          reason,
+          error: String(observerError),
+        }),
+      );
+    }
     await Effect.runPromise(Effect.logWarning("EDA watchdog recycled session runtime", event));
     await disposal;
   }

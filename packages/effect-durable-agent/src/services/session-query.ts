@@ -146,18 +146,32 @@ export class EDASessionQuery extends Context.Service<EDASessionQuery, EDASession
             const follow: Stream.Stream<PositionedEvent> = Stream.fromEffectRepeat(
               PubSub.take(live),
             ).pipe(Stream.filter((event) => shouldEmitLiveEvent(event, replayHead)));
-            const emittedKeys = new Set<string>();
-            const markEmitted = (event: PositionedEvent): boolean => {
+            // Only the bounded reconnectPrefix can overlap with live follow events; durable
+            // history through `replayHead` is already excluded from `follow` by `shouldEmitLiveEvent`.
+            const emittedPrefixKeys = new Set<string>();
+            const recordPrefixKey = (event: PositionedEvent): boolean => {
               const key = positionedEventKey(event);
-              if (emittedKeys.has(key)) return false;
-              emittedKeys.add(key);
+              if (emittedPrefixKeys.has(key)) return false;
+              emittedPrefixKeys.add(key);
               return true;
             };
             const dedupedFollow = follow.pipe(
-              Stream.filter((event) => !emittedKeys.has(positionedEventKey(event))),
+              Stream.filter((event) => {
+                if (emittedPrefixKeys.size === 0) return true;
+                const key = positionedEventKey(event);
+                if (emittedPrefixKeys.has(key)) {
+                  emittedPrefixKeys.delete(key);
+                  return false;
+                }
+                if (event.event.durability === "durable" && event.position.seq > replayHead) {
+                  // Any reconnectPrefix event anchored at or below replayHead can no longer arrive.
+                  emittedPrefixKeys.clear();
+                }
+                return true;
+              }),
             );
             if (reconnectPrefix.length === 0) {
-              return replay.pipe(Stream.filter(markEmitted), Stream.concat(dedupedFollow));
+              return replay.pipe(Stream.concat(dedupedFollow));
             }
             return Stream.suspend(() => {
               let offset = 0;
@@ -173,10 +187,10 @@ export class EDASessionQuery extends Context.Service<EDASessionQuery, EDASession
                       buffered !== undefined &&
                       comparePositionedEvents(buffered, durable) < 0
                     ) {
-                      if (markEmitted(buffered)) merged.push(buffered);
+                      if (recordPrefixKey(buffered)) merged.push(buffered);
                       buffered = reconnectPrefix[++offset];
                     }
-                    if (markEmitted(durable)) merged.push(durable);
+                    merged.push(durable);
                   }
                   return merged;
                 }),
@@ -184,7 +198,7 @@ export class EDASessionQuery extends Context.Service<EDASessionQuery, EDASession
                 Stream.concat(
                   Stream.suspend(() =>
                     Stream.fromIterable(reconnectPrefix.slice(offset)).pipe(
-                      Stream.filter(markEmitted),
+                      Stream.filter(recordPrefixKey),
                     ),
                   ),
                 ),

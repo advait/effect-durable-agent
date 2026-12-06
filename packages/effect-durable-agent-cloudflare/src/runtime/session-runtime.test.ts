@@ -275,4 +275,60 @@ describe("warm session runtime", () => {
       storage.db.close();
     }
   });
+
+  it("leaves no-progress recycling disabled by default and completes disposal even if onRecycle throws", async () => {
+    const storage = new SqliteDurableObjectStorage();
+    const defaultHost = runtime(storage);
+    const throwingHost = runtime(storage, {
+      watchdog: {
+        onRecycle: () => {
+          throw new Error("observer boom");
+        },
+      },
+    });
+    try {
+      await defaultHost.prepare(sessionId);
+      const lease = await defaultHost.keepAlive.acquire();
+      const initialVersion = defaultHost.version;
+      for (let i = 0; i < 6; i++) {
+        await defaultHost.alarm(sessionId);
+      }
+      expect(defaultHost.isReady(sessionId)).toBe(true);
+      expect(defaultHost.version).toBe(initialVersion);
+      await lease.release();
+
+      await throwingHost.prepare(sessionId);
+      await expect(
+        throwingHost.run(sessionId, () => Effect.die(new Error("original fatal"))),
+      ).rejects.toThrow("original fatal");
+      expect(throwingHost.isReady(sessionId)).toBe(false);
+    } finally {
+      await defaultHost.destroy();
+      await throwingHost.destroy();
+      storage.db.close();
+    }
+  });
+
+  it("rejects unsupported snapshot formats and non-_eda_ tables during restore", () => {
+    const source = new SqliteDurableObjectStorage();
+    const target = new SqliteDurableObjectStorage();
+    try {
+      const base = exportDurableObjectSqliteSnapshot(source);
+      expect(() =>
+        restoreDurableObjectSqliteSnapshot(
+          target,
+          JSON.parse(JSON.stringify({ ...base, format: "eda-sqlite-snapshot/v999" })),
+        ),
+      ).toThrow("Unsupported EDA SQLite snapshot format");
+      expect(() =>
+        restoreDurableObjectSqliteSnapshot(target, {
+          ...base,
+          tables: ["app_secret"],
+        }),
+      ).toThrow("_eda_ prefix");
+    } finally {
+      source.db.close();
+      target.db.close();
+    }
+  });
 });

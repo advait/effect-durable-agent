@@ -104,6 +104,10 @@ export const exportDurableObjectSqliteSnapshot = (
   const tables = ddl.filter((obj) => obj.type === "table").map((obj) => obj.name);
   const rowsByTable: Record<string, SnapshotRow[]> = {};
   let totalRows = 0;
+  let approxBytes = 0;
+  for (const item of ddl) {
+    approxBytes += item.name.length + item.sql.length + 32;
+  }
   for (const table of tables) {
     const primaryKey = sql
       .exec<{ name: string }>(
@@ -118,22 +122,30 @@ export const exportDurableObjectSqliteSnapshot = (
         `SELECT * FROM ${quoteIdentifier(table)} ORDER BY ${order}`,
       )
       .toArray();
-    rowsByTable[table] = rows.map((row) =>
-      Object.fromEntries(
-        Object.entries(row).map(([column, value]) => [
-          column,
-          value instanceof ArrayBuffer
-            ? { $blob: bytesToBase64(new Uint8Array(value)) }
-            : ArrayBuffer.isView(value)
-              ? {
-                  $blob: bytesToBase64(
-                    new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
-                  ),
-                }
-              : value,
-        ]),
-      ),
-    );
+    rowsByTable[table] = rows.map((row) => {
+      const encodedRow: Record<string, SnapshotValue> = {};
+      for (const [column, value] of Object.entries(row)) {
+        approxBytes += column.length + 6;
+        if (value instanceof ArrayBuffer) {
+          const encoded = bytesToBase64(new Uint8Array(value));
+          approxBytes += encoded.length + 14;
+          encodedRow[column] = { $blob: encoded };
+        } else if (ArrayBuffer.isView(value)) {
+          const encoded = bytesToBase64(
+            new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+          );
+          approxBytes += encoded.length + 14;
+          encodedRow[column] = { $blob: encoded };
+        } else if (typeof value === "string") {
+          approxBytes += value.length + 2;
+          encodedRow[column] = value;
+        } else {
+          approxBytes += 8;
+          encodedRow[column] = value;
+        }
+      }
+      return encodedRow;
+    });
     totalRows += rows.length;
   }
   const schemaVersion = tables.includes("_eda_schema_migrations")
@@ -143,7 +155,7 @@ export const exportDurableObjectSqliteSnapshot = (
         )
         .one().version
     : 0;
-  const data = {
+  return {
     format: durableObjectSqliteSnapshotFormat as typeof durableObjectSqliteSnapshotFormat,
     schemaVersion,
     tables,
@@ -151,8 +163,8 @@ export const exportDurableObjectSqliteSnapshot = (
     rowsByTable,
     capturedAtMs: (options.now ?? Date.now)(),
     totalRows,
+    approxBytes,
   };
-  return { ...data, approxBytes: new TextEncoder().encode(JSON.stringify(data)).byteLength };
 };
 
 /** Restore a trusted offline export to a fresh database (or drop `_eda_*` first when `replace: true`) in one transaction. */
@@ -162,6 +174,19 @@ export const restoreDurableObjectSqliteSnapshot = (
   options: { readonly replace?: boolean } = {},
 ): void =>
   storage.transactionSync(() => {
+    if (snapshot.format !== undefined && snapshot.format !== durableObjectSqliteSnapshotFormat) {
+      throw new Error(`Unsupported EDA SQLite snapshot format: ${String(snapshot.format)}`);
+    }
+    for (const table of snapshot.tables) {
+      if (!table.startsWith("_eda_")) {
+        throw new Error(`Snapshot table must use the _eda_ prefix: ${table}`);
+      }
+    }
+    for (const item of snapshot.ddl) {
+      if (item.type === "table" && !item.name.startsWith("_eda_")) {
+        throw new Error(`Snapshot DDL table must use the _eda_ prefix: ${item.name}`);
+      }
+    }
     const { sql } = storage;
     const existing = sql
       .exec<{ readonly name: string }>(

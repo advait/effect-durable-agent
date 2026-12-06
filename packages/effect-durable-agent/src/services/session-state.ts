@@ -1763,7 +1763,7 @@ const makeLiveSessionState = Effect.gen(function* () {
           submit,
           runId,
           input.modelSelection,
-          submittedMessage === undefined ? [] : [messageId],
+          [messageId],
           [commandStarted, ...(userMessage === undefined ? [] : [userMessage]), runStarted],
         );
         if (result.outcome !== undefined) {
@@ -1950,6 +1950,15 @@ const makeLiveSessionState = Effect.gen(function* () {
                         : undefined;
                     if (revalidated?._tag !== "Grantable") return undefined;
                     const inputMessageIds = [...revalidated.inputMessageIds];
+                    const syntheticMessageId =
+                      request.work._tag !== "Recovery" &&
+                      admitted._tag === "SubmitMessage" &&
+                      inputMessageIds.length === 0
+                        ? yield* ids.makeMessageId()
+                        : undefined;
+                    if (syntheticMessageId !== undefined) {
+                      inputMessageIds.push(syntheticMessageId);
+                    }
                     const policy = runStartPolicy({
                       commandId: command.commandId,
                       command: admitted,
@@ -2003,16 +2012,14 @@ const makeLiveSessionState = Effect.gen(function* () {
                       }
                     } else {
                       batch.push(yield* events.commandStarted({ commandId: command.commandId }));
-                      if (admitted._tag === "SubmitMessage" && inputMessageIds.length === 0) {
-                        const messageId = yield* ids.makeMessageId();
+                      if (admitted._tag === "SubmitMessage" && syntheticMessageId !== undefined) {
                         batch.push(
                           yield* events.userMessageCommitted({
                             commandId: command.commandId,
-                            messageId,
+                            messageId: syntheticMessageId,
                             content: admitted.content,
                           }),
                         );
-                        inputMessageIds.push(messageId);
                       }
                     }
                     batch.push(
@@ -3124,9 +3131,13 @@ const makeLiveSessionState = Effect.gen(function* () {
       decision._tag === "DeferDispatch" ||
       (decision._tag === "DispatchNoPendingCommand" &&
         current.commandQueues.pendingCommands.length > 0);
-    if (decision._tag === "CancelDispatch")
-      return yield* cancelDispatch(decision.commandId, decision.reason, decision.events);
     if (execution?._tag === "CompletedTurn") {
+      if (
+        decision._tag === "CancelDispatch" &&
+        current.commandQueues.pendingCommands.some((c) => c.commandId === decision.commandId)
+      ) {
+        return yield* cancelDispatch(decision.commandId, decision.reason, decision.events);
+      }
       switch (decision._tag) {
         case "DispatchCancelPendingMessage":
           return yield* cancelPendingMessage(decision.command);
@@ -3157,6 +3168,8 @@ const makeLiveSessionState = Effect.gen(function* () {
           return yield* continueOrFinishRunAfterTurn(execution.active, execution.turn);
       }
     }
+    if (decision._tag === "CancelDispatch")
+      return yield* cancelDispatch(decision.commandId, decision.reason, decision.events);
 
     if (execution?._tag === "RunningTurn") {
       switch (decision._tag) {

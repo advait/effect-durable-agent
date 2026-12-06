@@ -431,10 +431,6 @@ const makeDurableObjectSessionStore = (
     sinkCheckpointDomain: storage,
     append,
     eventsAfter: (afterSeq) => makeCommittedEventStream(sql, sessionId, afterSeq),
-    frameworkEventsThrough: (throughSeq, types) =>
-      types.length === 0
-        ? Stream.empty
-        : makeCommittedEventStream(sql, sessionId, SequenceNumber.make(0), throughSeq, types),
     loadCommittedEventsBySeq: (seqs) =>
       Effect.try({
         try: () =>
@@ -518,12 +514,10 @@ const makeCommittedEventStream = (
   sql: DurableObjectSqlStorage,
   sessionId: SessionId,
   afterSeq: SequenceNumber,
-  throughSeq?: SequenceNumber,
-  frameworkTypes?: ReadonlyArray<string>,
 ): Stream.Stream<CommittedDurableEvent, EDASessionStoreError> =>
   Stream.fromPull(
     Effect.sync(() => {
-      let cursor: DurableObjectEventPageCursor = { afterSeq, throughSeq };
+      let cursor: DurableObjectEventPageCursor = { afterSeq, throughSeq: undefined };
       let done = false;
       return Effect.gen(function* () {
         if (done) {
@@ -532,7 +526,7 @@ const makeCommittedEventStream = (
         // DO SQLite is synchronous; yield between bounded pages so eager consumers do not
         // monopolize the isolate with one long replay/decode loop.
         yield* Effect.yieldNow;
-        const page = yield* readCommittedEventPage(sql, sessionId, cursor, frameworkTypes);
+        const page = yield* readCommittedEventPage(sql, sessionId, cursor);
         if (page.events.length === 0) {
           done = true;
           return yield* Cause.done();
@@ -551,7 +545,6 @@ const readCommittedEventPage = (
   sql: DurableObjectSqlStorage,
   sessionId: SessionId,
   cursor: DurableObjectEventPageCursor,
-  frameworkTypes?: ReadonlyArray<string>,
 ): Effect.Effect<
   {
     readonly events: ReadonlyArray<CommittedDurableEvent>;
@@ -572,13 +565,11 @@ const readCommittedEventPage = (
             SELECT ${eventLogColumns}
             FROM _eda_event_log
             WHERE seq > ? AND seq <= ?
-              ${frameworkTypes === undefined ? "" : `AND namespace = ? AND type IN (${frameworkTypes.map(() => "?").join(",")})`}
             ORDER BY seq ASC
             LIMIT ?
           `,
           cursor.afterSeq,
           throughSeq,
-          ...(frameworkTypes === undefined ? [] : [effectDurableAgentNamespace, ...frameworkTypes]),
           durableObjectEventReadPageRows,
         )
         .toArray()
