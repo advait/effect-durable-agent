@@ -221,6 +221,14 @@ export interface EDASessionStoreShape {
     commandId: CommandId,
   ) => Effect.Effect<CommandRecord | undefined, EDASessionStoreError>;
   readonly schemaVersion?: () => Effect.Effect<number, EDASessionStoreError>;
+  /**
+   * Durable strictly monotonic allocator for external lease `requestId` values.
+   * Persists the counter independently of the event log so crashes during `Acquiring`
+   * (before any `RunLeaseAwaited` or `RunStarted` event commits) never reuse a request id.
+   */
+  readonly allocateLeaseRequestId?: (
+    minNext: number,
+  ) => Effect.Effect<number, EDASessionStoreError>;
   /** Identity shared with the checkpoint adapter when append can commit its cursor atomically. */
   readonly sinkCheckpointDomain?: object;
   /**
@@ -330,6 +338,7 @@ const inMemoryStoreLayer = (
           config,
           committed,
         ),
+        lastLeaseRequestId: 0,
       });
       return Context.make(
         EDASessionStore,
@@ -343,6 +352,7 @@ interface InMemoryStoreData {
   readonly summaries: ReadonlyMap<SummaryId, CompactionSummaryArtifact>;
   readonly reducerCheckpoints: ReadonlyMap<string, EDAReducerCheckpoint>;
   readonly transcript: InMemoryTranscriptState;
+  readonly lastLeaseRequestId: number;
 }
 
 const seedCommittedEvents = (
@@ -545,12 +555,18 @@ const makeInMemoryStore = (
             // Projection staging commits with the events; a projection failure freezes only
             // the failed version and never fails the append.
             transcript,
+            lastLeaseRequestId: current.lastLeaseRequestId,
           },
         ];
       });
     });
 
   return {
+    allocateLeaseRequestId: (minNext) =>
+      Ref.modify(data, (current) => {
+        const next = Math.max(current.lastLeaseRequestId + 1, Math.max(1, Math.floor(minNext)));
+        return [next, { ...current, lastLeaseRequestId: next }];
+      }),
     append: (batch) =>
       append(batch).pipe(
         Effect.catchDefect((cause) =>

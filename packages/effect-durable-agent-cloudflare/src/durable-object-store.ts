@@ -175,6 +175,8 @@ const durableObjectDedupeKeySchemaVersion = 4;
 
 export const durableObjectEventKeysAndChunksSchemaVersion = 5;
 export const durableObjectReducerCheckpointChunksSchemaVersion = 6;
+/** Forward migration adding durable monotonic lease request sequence table `_eda_lease_request_seq`. */
+export const durableObjectLeaseRequestSeqSchemaVersion = 7;
 export const durableObjectEventChunkThresholdBytes = 1_000_000;
 export const durableObjectEventLogicalCapBytes = maxAppEventBytes;
 // JSON.stringify never emits leading whitespace. Even an app fact shaped exactly
@@ -561,6 +563,19 @@ const migrateDurableObjectSessionStore = (storage: DurableObjectSessionStorage) 
             durableObjectReducerCheckpointChunksSchemaVersion,
           );
         }
+
+        if (currentVersion < durableObjectLeaseRequestSeqSchemaVersion) {
+          sql.exec(`
+            CREATE TABLE IF NOT EXISTS _eda_lease_request_seq (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              next_id INTEGER NOT NULL
+            )
+          `);
+          sql.exec(
+            "INSERT INTO _eda_schema_migrations (id) VALUES (?)",
+            durableObjectLeaseRequestSeqSchemaVersion,
+          );
+        }
       }),
     catch: (error) => durableStoreError("migrating DurableObjectSessionStore", error),
   });
@@ -731,6 +746,26 @@ const makeDurableObjectSessionStore = (
     });
   return {
     sinkCheckpointDomain: storage,
+    allocateLeaseRequestId: (minNext) =>
+      Effect.try({
+        try: () =>
+          storage.transactionSync(() => {
+            const normalizedMin = Math.max(1, Math.floor(minNext));
+            const row = sql
+              .exec<{ readonly next_id: number }>(
+                "SELECT next_id FROM _eda_lease_request_seq WHERE id = 1",
+              )
+              .toArray()[0];
+            const allocated = Math.max((row?.next_id ?? 0) + 1, normalizedMin);
+            sql.exec(
+              `INSERT INTO _eda_lease_request_seq (id, next_id) VALUES (1, ?)
+               ON CONFLICT(id) DO UPDATE SET next_id = excluded.next_id`,
+              allocated,
+            );
+            return allocated;
+          }),
+        catch: (error) => durableStoreError("allocating lease request id", error),
+      }),
     schemaVersion: () =>
       Effect.try({
         try: () =>

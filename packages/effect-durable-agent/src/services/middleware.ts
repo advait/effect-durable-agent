@@ -193,6 +193,12 @@ export interface EDALeaseCancelWaiterInput {
  */
 export interface EDALeaseMiddleware {
   readonly name?: string;
+  /** Per-attempt timeout for `acquire(...)` before converting a hang into `EDALeaseError`. Default `15_000` ms. */
+  readonly acquireTimeoutMs?: number;
+  /** Fallback delay before retrying after `EDALeaseError` / `Stale` cap when no durable wakeup adapter exists. Default `2_000` ms. */
+  readonly retryDelayMs?: number;
+  /** Bounded backoff delays (ms) between consecutive `Stale` responses before falling back to retry wakeup. Default `[50, 100, 200, 500]`. */
+  readonly staleBackoffMs?: ReadonlyArray<number>;
   readonly acquire: (
     context: EDALeaseAcquireContext,
   ) => Effect.Effect<EDALeaseAcquireResult, EDALeaseError>;

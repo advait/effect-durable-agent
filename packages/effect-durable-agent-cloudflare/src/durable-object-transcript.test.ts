@@ -635,6 +635,7 @@ describe("Durable Object transcript upgrades and edge failures", () => {
       { id: 4 },
       { id: 5 },
       { id: 6 },
+      { id: 7 },
     ]);
     expect(eventCount(storage)).toBe(log.events.length);
     expect(upgraded.service.hasPendingWork()).toBe(true);
@@ -662,6 +663,7 @@ describe("Durable Object transcript upgrades and edge failures", () => {
       { id: 4 },
       { id: 5 },
       { id: 6 },
+      { id: 7 },
     ]);
     upgraded.append(log.events.slice(20));
     expect(storedProjection(storage)).toEqual(referenceProjection(gia, log.events));

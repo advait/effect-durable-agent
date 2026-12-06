@@ -9,6 +9,7 @@ import {
   CompactionId,
   ContextVersion,
   InferenceId,
+  LeaseRequestId,
   MessageId,
   RunId,
   SequenceNumber,
@@ -179,17 +180,48 @@ const toEnvelope = (record: TranscriptRecord): TranscriptRecordEnvelope =>
   JSON.parse(JSON.stringify(Schema.encodeSync(TranscriptRecordFromEnvelope)(record)));
 
 describe("transcript records", () => {
-  it("round-trips every record kind through its JSON envelope", () => {
+  it("round-trips every record kind through its JSON envelope (format 1 for normal rows, format 2 only for AwaitingLease)", () => {
     for (const record of records) {
       const envelope = toEnvelope(record);
       expect(envelope).toMatchObject({
-        format: transcriptRecordEnvelopeFormat,
+        format: 1,
         kind: record.kind,
         id: record.id,
       });
       expect(Schema.decodeUnknownSync(TranscriptRecordFromEnvelope)(envelope)).toEqual(record);
       expect(Schema.decodeUnknownSync(TranscriptRecordViewFromEnvelope)(envelope)).toEqual(record);
     }
+
+    const awaitingUser: TranscriptRecord = {
+      kind: "user",
+      id: transcriptRecordId.user(commandId),
+      updatedSeq: seq(3),
+      commandId,
+      messageIds: [MessageId.make(uuid(7))],
+      disposition: "queue",
+      content: [Prompt.textPart({ text: "waiting for lease" })],
+      state: {
+        _tag: "AwaitingLease",
+        requestId: LeaseRequestId.make(1),
+        reason: "owner-limit",
+        details: { position: 2 },
+      },
+      decorations: {},
+      submittedSeq: seq(2),
+      submittedAtMs: at,
+    };
+    const awaitingEnvelope = toEnvelope(awaitingUser);
+    expect(awaitingEnvelope).toMatchObject({
+      format: transcriptRecordEnvelopeFormat,
+      kind: "user",
+      id: awaitingUser.id,
+    });
+    expect(Schema.decodeUnknownSync(TranscriptRecordFromEnvelope)(awaitingEnvelope)).toEqual(
+      awaitingUser,
+    );
+    expect(Schema.decodeUnknownSync(TranscriptRecordViewFromEnvelope)(awaitingEnvelope)).toEqual(
+      awaitingUser,
+    );
   });
 
   it("keeps id and position for kinds and formats this reader cannot interpret", () => {

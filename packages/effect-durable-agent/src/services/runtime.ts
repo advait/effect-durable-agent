@@ -73,6 +73,8 @@ export interface EDARuntimeShape {
   readonly grantRun: (command: GrantRunCommand) => ReturnType<SessionStateShape["grantRun"]>;
   /** Trusted async lease-grant (`unblock`) callback from an external run-capacity coordinator. */
   readonly grantLease: (grant: EDALeaseGrantInput) => ReturnType<SessionStateShape["grantLease"]>;
+  /** Reconcile a durable `AwaitingLease` record with an idempotent `acquire(reqId)` call. */
+  readonly reconcileAwaitingLease: () => ReturnType<SessionStateShape["reconcileAwaitingLease"]>;
   /** Durable host wakeup callback; retry delivery without waiting for authorization. */
   readonly retryRunSchedulingDelivery: SessionStateShape["retryRunSchedulingDelivery"];
   /** Submit commands and/or app durable events durably and wake the dispatch process if needed. */
@@ -167,6 +169,7 @@ const makeLiveRuntime = (config: EDARuntimeConfig) =>
       runRequestOutcome: query.runRequestOutcome,
       grantRun: (command: GrantRunCommand) => sessionState.grantRun(command, runInput),
       grantLease: (grant: EDALeaseGrantInput) => sessionState.grantLease(grant, runInput),
+      reconcileAwaitingLease: () => sessionState.reconcileAwaitingLease(runInput),
       retryRunSchedulingDelivery: () => sessionState.retryRunSchedulingDelivery(),
       submit,
       decide: <Input, Result, Rejection>(

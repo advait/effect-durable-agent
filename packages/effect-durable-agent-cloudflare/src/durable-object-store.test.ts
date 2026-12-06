@@ -89,6 +89,7 @@ import {
 } from "effect-durable-agent/domain/reduced-state";
 import {
   durableObjectEventLogicalCapBytes,
+  durableObjectLeaseRequestSeqSchemaVersion,
   durableObjectReducerCheckpointChunksSchemaVersion,
   durableObjectSerializedJsonHardCapBytes,
   DurableObjectSessionStore,
@@ -1192,7 +1193,7 @@ describe("EDASessionStore", () => {
     expect(result.migratedRows).toEqual(
       result.schema3Rows.map((row) => ({ ...row, keyIsNull: true })),
     );
-    expect(result.version).toBe(6);
+    expect(result.version).toBe(durableObjectLeaseRequestSeqSchemaVersion);
     expect(result.repeatSeq).toBe(5);
     expect(result.log.slice(3)).toEqual([
       [EVENT_ID_C, 1, undefined],
@@ -1230,8 +1231,8 @@ describe("EDASessionStore", () => {
     const head = Effect.runSync(program);
 
     expect(head).toBe(1);
-    expect(fakeSql.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6]);
-    expect(fakeSql.migrationInsertCount).toBe(6);
+    expect(fakeSql.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(fakeSql.migrationInsertCount).toBe(7);
   });
 
   it("pages DurableObjectSessionStore event replay through bounded SQL reads", () => {
@@ -1378,17 +1379,24 @@ describe("EDASessionStore", () => {
       await Effect.runPromise(
         Effect.gen(function* () {
           const store = yield* DurableObjectSessionStore.make({ sessionId, storage: source });
-          expect(yield* store.schemaVersion()).toBe(
-            durableObjectReducerCheckpointChunksSchemaVersion,
-          );
+          expect(yield* store.schemaVersion()).toBe(durableObjectLeaseRequestSeqSchemaVersion);
 
-          // Simulate upgrading a schema-5 database to schema-6
+          // Simulate upgrading a schema-5 database to schema-7
           source.db.exec(
-            "DROP TABLE _eda_reducer_checkpoint_chunks; DELETE FROM _eda_schema_migrations WHERE id = 6",
+            "DROP TABLE _eda_reducer_checkpoint_chunks; DROP TABLE _eda_lease_request_seq; DELETE FROM _eda_schema_migrations WHERE id >= 6",
           );
           yield* DurableObjectSessionStore.migrate(source);
           yield* DurableObjectSessionStore.migrate(source);
-          expect(yield* store.schemaVersion()).toBe(6);
+          expect(yield* store.schemaVersion()).toBe(durableObjectLeaseRequestSeqSchemaVersion);
+          expect(durableObjectReducerCheckpointChunksSchemaVersion).toBe(6);
+
+          // Migration 7: durable monotonic lease requestId allocator persists across restarts
+          expect(yield* store.allocateLeaseRequestId!(1)).toBe(1);
+          expect(yield* store.allocateLeaseRequestId!(1)).toBe(2);
+          expect(yield* store.allocateLeaseRequestId!(10)).toBe(10);
+          expect(yield* store.allocateLeaseRequestId!(1)).toBe(11);
+          const reopened = yield* DurableObjectSessionStore.make({ sessionId, storage: source });
+          expect(yield* reopened.allocateLeaseRequestId!(1)).toBe(12);
 
           // 1. Round-trip >1 MiB multibyte UTF-8 + BOM payload through chunks
           yield* store.saveReducerCheckpoint({

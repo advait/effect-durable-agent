@@ -56,6 +56,11 @@ export interface EDARuntimeLayerOptions extends EDAMiddlewareOptions {
   readonly keepAliveLayer?: Layer.Layer<EDAKeepAlive>;
   /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
   readonly maxConsecutiveRecoveries?: number;
+  /**
+   * Defer startup reconciliation of pre-existing hydrated `AwaitingLease` records so hosts woken
+   * directly by `grantLease` avoid speculative `acquire()` RPCs. Defaults to `false`.
+   */
+  readonly deferStartupLeaseReconcile?: boolean;
   readonly modelResolverLayer: Layer.Layer<ModelResolver>;
   readonly promptProjectorLayer?: Layer.Layer<EDAPromptProjector>;
   readonly reducerRegistryLayer?: Layer.Layer<EDAReducerRegistry>;
@@ -84,6 +89,7 @@ export const makeEDARuntimeLayer = ({
   compactionPolicyLayer,
   keepAliveLayer,
   maxConsecutiveRecoveries,
+  deferStartupLeaseReconcile,
   modelResolverLayer,
   promptProjectorLayer,
   reducerRegistryLayer,
@@ -159,9 +165,14 @@ export const makeEDARuntimeLayer = ({
       ),
     ),
   );
-  const State = SessionState.live(
-    maxConsecutiveRecoveries === undefined ? undefined : { maxConsecutiveRecoveries },
-  ).pipe(
+  const sessionStateOptions =
+    maxConsecutiveRecoveries === undefined && deferStartupLeaseReconcile === undefined
+      ? undefined
+      : {
+          ...(maxConsecutiveRecoveries === undefined ? {} : { maxConsecutiveRecoveries }),
+          ...(deferStartupLeaseReconcile === undefined ? {} : { deferStartupLeaseReconcile }),
+        };
+  const State = SessionState.live(sessionStateOptions).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         Store,

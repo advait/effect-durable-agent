@@ -214,7 +214,7 @@ describe("warm session runtime", () => {
       };
       const snapshot = exportDurableObjectSqliteSnapshot(source);
       expect(snapshot.format).toBe("eda-sqlite-snapshot/v1");
-      expect(snapshot.schemaVersion).toBe(6);
+      expect(snapshot.schemaVersion).toBe(7);
       expect(snapshot.tables).not.toContain("app_secret");
       expect(snapshot.totalRows).toBeGreaterThan(0);
       expect(snapshot.rowsByTable._eda_offline).toEqual([

@@ -226,6 +226,8 @@ export interface EdaTestLayerOptions extends EDAMiddlewareOptions {
   readonly sessionEventObserverLayer?: Layer.Layer<SessionEventObserver>;
   /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
   readonly maxConsecutiveRecoveries?: number;
+  /** Optional shared session store layer for simulating restarts against one persistent store. */
+  readonly sessionStoreLayer?: Layer.Layer<EDASessionStore>;
 }
 
 /**
@@ -235,9 +237,11 @@ export interface EdaTestLayerOptions extends EDAMiddlewareOptions {
  */
 export const makeEdaTestLayer = (options: EdaTestLayerOptions) => {
   const BaseStore =
-    options.seedEvents === undefined
-      ? EDASessionStore.InMemory(options.sessionId, options)
-      : EDASessionStore.InMemorySeeded(options.sessionId, options.seedEvents, options);
+    options.sessionStoreLayer !== undefined
+      ? options.sessionStoreLayer
+      : options.seedEvents === undefined
+        ? EDASessionStore.InMemory(options.sessionId, options)
+        : EDASessionStore.InMemorySeeded(options.sessionId, options.seedEvents, options);
   const wrapStore =
     options.appEvents === undefined
       ? options.wrapStore
@@ -255,8 +259,19 @@ export const makeEdaTestLayer = (options: EdaTestLayerOptions) => {
             return wrapStore(inner);
           }),
         ).pipe(Layer.provide(BaseStore));
+  const effectiveLeaseMiddleware =
+    options.leaseMiddleware === undefined
+      ? undefined
+      : options.clock !== "live" && options.leaseMiddleware.acquireTimeoutMs === undefined
+        ? { ...options.leaseMiddleware, acquireTimeoutMs: Number.POSITIVE_INFINITY }
+        : options.leaseMiddleware;
   const Admission = Layer.mergeAll(
-    Layer.succeed(Middleware, options),
+    Layer.succeed(Middleware, {
+      ...options,
+      ...(effectiveLeaseMiddleware === undefined
+        ? {}
+        : { leaseMiddleware: effectiveLeaseMiddleware }),
+    }),
     Layer.succeed(RegisteredAppEvents, options.appEvents),
     Layer.sync(EDADeciderRegistry, () =>
       makeEDADeciderRegistry(options.deciders ?? [], options.appEvents),
