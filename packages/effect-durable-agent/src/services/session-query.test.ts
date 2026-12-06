@@ -105,6 +105,37 @@ const commitDurables = (session: SessionStateShape, count: number) =>
   );
 
 describe("EDASessionQuery", () => {
+  it("reads the durable prefix only as a reconnect consumer pulls it", async () => {
+    let pulled = 0;
+    const layer = makeEdaTestLayer({
+      sessionId: SESSION_ID,
+      wrapStore: (store) => ({
+        ...store,
+        eventsAfter: (seq) =>
+          store.eventsAfter(seq).pipe(
+            Stream.rechunk(1),
+            Stream.tap(() =>
+              Effect.sync(() => {
+                pulled++;
+              }),
+            ),
+          ),
+      }),
+    });
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* SessionState;
+          yield* commitDurables(session, 12);
+          const stream = yield* (yield* EDASessionQuery).eventsAfter(SequenceNumber.make(0));
+          expect(pulled).toBe(0);
+          expect(yield* stream.pipe(Stream.take(1), Stream.runCollect)).toHaveLength(1);
+          expect(pulled).toBe(1);
+        }),
+      ).pipe(Effect.provide(layer)),
+    );
+  });
+
   it("replays only durable events with seq after the resume point up to the replay head", async () => {
     const program = Effect.scoped(
       Effect.gen(function* () {

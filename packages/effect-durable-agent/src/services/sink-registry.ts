@@ -1,6 +1,8 @@
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -12,7 +14,13 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
-import { foldReducedState, initialReducedState, type ReducedState } from "../domain/reduced-state";
+import {
+  foldFrameworkBatch,
+  foldReducedState,
+  initialReducedState,
+  type ReducedState,
+} from "../domain/reduced-state";
+import { deriveCommandQueues } from "../domain/command-queues";
 import { EDAReducerRegistry, type EDAReducerStateSnapshot } from "./reducer-registry";
 import { EventId, SessionId, SequenceNumber } from "../types/core";
 import type {
@@ -20,7 +28,7 @@ import type {
   EphemeralEventEnvelope,
   PositionedEvent,
 } from "../types/events";
-import type { EDASessionStoreShape } from "./session-store";
+import type { SinkCursorCommit, EDASessionStoreShape } from "./session-store";
 import { type CommittedDurableEvent, EDASessionStore, EDASessionStoreError } from "./session-store";
 import { EventFactory } from "./event-factory";
 import type { EventFactoryShape } from "./event-factory";
@@ -61,14 +69,14 @@ export interface EDASinkDurableBatch<E = DecodedDurableEvent> extends EDASinkRaw
   readonly reducerStates: EDAReducerStateSnapshot;
 }
 
-/** Typed, sink-owned durable state stored independently from cursor advancement. */
+/** Typed durable state owned by one sink. */
 export interface EDASinkCheckpoint {
   /** Decode current durable state, or return `initial` for a new or legacy cursor row. */
   readonly get: <State>(
     schema: Schema.Codec<State, unknown, never, never>,
     initial: State,
   ) => Effect.Effect<State, EDASessionStoreError>;
-  /** Validate, encode, and durably save state without advancing the sink cursor. */
+  /** Stage state until the current delivery succeeds. Background saves persist at the current cursor. */
   readonly save: <State>(
     schema: Schema.Codec<State, unknown, never, never>,
     state: State,
@@ -92,9 +100,8 @@ export interface EDASinkContext {
     event: EphemeralEventEnvelope,
   ) => Effect.Effect<PositionedEvent, EDASessionStoreError>;
   /**
-   * Stage durable events; the runner commits them after the sink succeeds, in a transaction
-   * separate from the cursor commit. A crash between the two redelivers the batch, so give each
-   * staged event a `dedupeKey` derived from what caused it; one without a key logs a warning.
+   * Stage durable events for acknowledgment. SQLite commits them with the cursor. For adapters
+   * without atomic cursor support, use stable dedupe keys to make redelivery idempotent.
    *
    * An event the app event admission rules refuse fails with a `SessionCommandAdmissionConflict`
    * and is not staged: a framework lifecycle event (`framework_event`), a payload that is not
@@ -125,7 +132,7 @@ export interface EDAProjectedDurableSinkDefinition extends EDADurableSinkOptions
   readonly process: (
     batch: EDASinkDurableBatch,
     ctx: EDASinkContext,
-  ) => Effect.Effect<void, SessionCommandAdmissionConflict>;
+  ) => Effect.Effect<void | EDASinkHalt, SessionCommandAdmissionConflict>;
 }
 
 /** Raw consumer that never hydrates, folds, or retains a session projection. */
@@ -133,7 +140,7 @@ export interface EDARawDurableSinkDefinition extends EDADurableSinkOptions {
   readonly process: (
     batch: EDASinkRawDurableBatch,
     ctx: EDASinkContext,
-  ) => Effect.Effect<void, SessionCommandAdmissionConflict>;
+  ) => Effect.Effect<void | EDASinkHalt, SessionCommandAdmissionConflict>;
 }
 
 /** Durable sink definition backed by a checkpoint and an app-owned delivery policy. */
@@ -153,8 +160,7 @@ export interface EDAEphemeralSinkDefinition {
  * Every sink runs on one serialized position-ordered lane. Sinks own retry and
  * terminal failure handling, so callbacks have no typed error channel except a
  * `stageDurable` refusal, which stops the runner without acknowledging the batch.
- * An unexpected defect is logged and skipped before the durable checkpoint
- * advances. Ephemeral callbacks are best-effort and are only processed after the
+ * An explicit halt or defect stops delivery with the cursor at its last acknowledgment. Ephemeral callbacks are best-effort and are only processed after the
  * durable prefix at their anchor sequence has been projected.
  */
 interface EDASinkOptions {
@@ -175,6 +181,10 @@ export interface EDARawSink extends EDASinkOptions {
 }
 
 /** The outer discriminant preserves contextual callback typing for inline default sinks. */
+export interface EDASinkHalt {
+  readonly _tag: "Halt";
+  readonly reason?: string;
+}
 export type EDASink = EDAProjectedSink | EDARawSink;
 
 /** Projected and raw overloads preserve contextual callback inference and literal names. */
@@ -188,6 +198,8 @@ function makeSink(sink: EDASink): EDASink {
 /** Convenience constructor preserving a sink's literal name/type information. */
 export const EDASink = {
   make: makeSink,
+  halt: (reason?: string): EDASinkHalt =>
+    reason === undefined ? { _tag: "Halt" } : { _tag: "Halt", reason },
   /** The live-event schema owns both subscription filtering and callback typing. */
   forEphemeralEvents: <E extends import("../types/events").EventEnvelope>(
     interests: Schema.Codec<E, unknown, never, never>,
@@ -208,7 +220,7 @@ export const EDASink = {
         readonly process: (
           batch: EDASinkDurableBatch<E>,
           ctx: EDASinkContext,
-        ) => Effect.Effect<void, SessionCommandAdmissionConflict>;
+        ) => Effect.Effect<void | EDASinkHalt, SessionCommandAdmissionConflict>;
       };
     },
   ): EDAProjectedSink => ({
@@ -233,6 +245,10 @@ export const EDASink = {
 
 /** Session-owned capabilities needed to start all registered sink runners. */
 export interface EDASinkRunnerStartInput {
+  readonly appendWithCheckpoint?: (
+    events: ReadonlyArray<DurableEventEnvelope>,
+    checkpoint: SinkCursorCommit,
+  ) => Effect.Effect<ReadonlyArray<CommittedDurableEvent>, EDASessionStoreError>;
   readonly appendDurableBatch: (
     events: ReadonlyArray<DurableEventEnvelope>,
   ) => Effect.Effect<ReadonlyArray<CommittedDurableEvent>, EDASessionStoreError>;
@@ -275,6 +291,10 @@ export class EDASinkRegistry extends Context.Service<EDASinkRegistry, EDASinkReg
     Layer.effect(EDASinkRegistry, makeSinkRegistry(sinks));
 }
 
+const backgroundSinkWork = Context.Reference<boolean>("effect-durable-agent/SinkBackgroundWork", {
+  defaultValue: () => false,
+});
+
 const defaultBatchSize = 100;
 const sinkCheckpointFormatVersion = 1;
 
@@ -299,6 +319,9 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
     const reducerRegistry = yield* EDAReducerRegistry;
     const keepAlive = yield* EDAKeepAlive;
     const appEventAdmission = makeAppEventAdmission(yield* RegisteredAppEvents);
+    const atomic =
+      store.sinkCheckpointDomain !== undefined &&
+      store.sinkCheckpointDomain === checkpointStore.sinkCheckpointDomain;
     const started = yield* Ref.make(false);
     const hydrationGate = yield* Semaphore.make(1);
     const deliveries: Array<{
@@ -324,8 +347,8 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
         Effect.gen(function* () {
           const admitted = appEventAdmission.admit(event);
           if (Result.isFailure(admitted)) return yield* appEventConflict(admitted.failure);
-          // Staged events and the cursor commit separately; only a key collapses a restaged event.
-          if (event.dedupeKey === undefined) {
+          // Adapters without a shared transaction need app keys to deduplicate retries.
+          if (!atomic && event.dedupeKey === undefined) {
             yield* Effect.logWarning("EDA sink staged a durable event without a dedupeKey", {
               sink: sinkName,
               namespace: event.namespace,
@@ -334,12 +357,65 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
           }
           staged.push(admitted.success);
         }),
-      forkScoped: (effect) => effect.pipe(Effect.forkIn(scope), Effect.asVoid),
+      forkScoped: (effect) =>
+        effect.pipe(
+          Effect.provideService(backgroundSinkWork, true),
+          Effect.forkIn(scope),
+          Effect.asVoid,
+        ),
     });
+
+    const deferredByCursor = new Map<number, number>();
+    const sharedHydrations = new Map<
+      number,
+      {
+        remaining: number;
+        readonly deferred: Deferred.Deferred<SinkProjection, EDASessionStoreError>;
+      }
+    >();
+
+    const hydrateCursorFromGenesis = (cursor: SequenceNumber, sinkNameForSpan: string) =>
+      Effect.gen(function* () {
+        let reduced = initialReducedState;
+        let reducerStates = reducerRegistry.initial;
+        yield* store.eventsAfter(SequenceNumber.make(0)).pipe(
+          Stream.takeWhile((event) => event.position.seq <= cursor),
+          Stream.runForEachArray((page) =>
+            Effect.sync(() => {
+              reduced = foldFrameworkBatch(reduced, page, { skipCommandQueues: true }).state;
+              reducerStates = reducerRegistry.reduce(reducerStates, page);
+            }),
+          ),
+        );
+        if (reduced.lastSeq !== cursor) {
+          return yield* new EDASessionStoreError({
+            message: `Sink ${sinkNameForSpan} could not reconstruct its cursor`,
+          });
+        }
+        return {
+          reduced: { ...reduced, commandQueues: deriveCommandQueues(reduced) },
+          reducerStates,
+        } satisfies SinkProjection;
+      }).pipe(
+        Effect.withSpan("agent.sink.hydrate", {
+          attributes: {
+            "eda.sink.name": sinkNameForSpan,
+            "eda.session.id": session.sessionId,
+            "eda.seq.through": cursor,
+          },
+        }),
+        hydrationGate.withPermits(1),
+      );
 
     const makeSinkRunner = Effect.fnUntraced(function* (
       sink: EDASink,
-      { initialProjection, appendDurableBatch, publishEphemeral, scope }: EDASinkRunnerStartInput,
+      {
+        initialProjection,
+        appendDurableBatch,
+        appendWithCheckpoint,
+        publishEphemeral,
+        scope,
+      }: EDASinkRunnerStartInput,
     ) {
       // Long-lived fibers capture the head and capabilities, not the initial projection.
       const initialHead = initialProjection.reduced.lastSeq;
@@ -354,6 +430,9 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
           message: `Sink ${sink.name} cursor exceeds session head`,
         });
       }
+      if (sink.state !== "none" && cursor > 0 && cursor < initialHead) {
+        deferredByCursor.set(cursor, (deferredByCursor.get(cursor) ?? 0) + 1);
+      }
       // Keep only an exact projection seed; lagging workers reconstruct in their own scope.
       const state = yield* Ref.make<SinkProjection | undefined>(
         sink.state === "none"
@@ -367,37 +446,51 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
               ? { reduced: initialReducedState, reducerStates: reducerRegistry.initial }
               : undefined,
       );
-      const inbox = yield* makeSinkInbox(initialHead).pipe(Scope.provide(scope));
+      const runnerScope = yield* Scope.fork(scope);
+      const inbox = yield* makeSinkInbox(initialHead).pipe(Scope.provide(runnerScope));
       deliveries.push({ sink, inbox });
       const ensureProjection = Effect.fnUntraced(function* () {
         const existing = yield* Ref.get(state);
         if (existing !== undefined) return existing;
-        const hydrated = yield* store.eventsAfter(SequenceNumber.make(0)).pipe(
-          Stream.takeWhile((event) => event.position.seq <= cursor),
-          Stream.chunks,
-          Stream.runFold(
-            (): SinkProjection => ({
-              reduced: initialReducedState,
-              reducerStates: reducerRegistry.initial,
-            }),
-            (current, page): SinkProjection => ({
-              reduced: foldReducedState(current.reduced, page),
-              reducerStates: reducerRegistry.reduce(current.reducerStates, page),
-            }),
-          ),
-          Effect.withSpan("agent.sink.hydrate", {
-            attributes: {
-              "eda.sink.name": sink.name,
-              "eda.session.id": session.sessionId,
-              "eda.seq.through": cursor,
-            },
-          }),
-          hydrationGate.withPermits(1),
-        );
-        if (hydrated.reduced.lastSeq !== cursor) {
-          return yield* new EDASessionStoreError({
-            message: `Sink ${sink.name} could not reconstruct its cursor`,
-          });
+        const shareCount = deferredByCursor.get(cursor) ?? 1;
+        let hydrated: SinkProjection;
+        if (shareCount <= 1) {
+          hydrated = yield* hydrateCursorFromGenesis(cursor, sink.name);
+        } else {
+          let shared = sharedHydrations.get(cursor);
+          if (shared === undefined) {
+            const deferred = yield* Deferred.make<SinkProjection, EDASessionStoreError>();
+            shared = { remaining: shareCount, deferred };
+            sharedHydrations.set(cursor, shared);
+            const entry = shared;
+            const exit = yield* Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                const outcome = yield* Effect.exit(
+                  restore(hydrateCursorFromGenesis(cursor, sink.name)),
+                );
+                entry.remaining -= 1;
+                if (entry.remaining <= 0 || Exit.isFailure(outcome)) {
+                  sharedHydrations.delete(cursor);
+                }
+                yield* Deferred.done(entry.deferred, outcome);
+                return outcome;
+              }),
+            );
+            if (Exit.isFailure(exit)) {
+              return yield* Effect.failCause(exit.cause);
+            }
+            hydrated = exit.value;
+          } else {
+            const entry = shared;
+            hydrated = yield* Deferred.await(entry.deferred).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  entry.remaining -= 1;
+                  if (entry.remaining <= 0) sharedHydrations.delete(cursor);
+                }),
+              ),
+            );
+          }
         }
         yield* Ref.set(state, hydrated);
         return hydrated;
@@ -433,15 +526,47 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
         const eventsForSink =
           durable === undefined ? [] : filterInterested(fresh, durable.interests);
 
+        const staged: Array<AdmittedAppEvent> = [];
+        let draft: SerializedSinkState | undefined;
         if (durable !== undefined && eventsForSink.length > 0) {
           yield* Effect.gen(function* () {
-            const staged: Array<AdmittedAppEvent> = [];
+            const deliveryCheckpoint: EDASinkCheckpoint = {
+              get: (schema, initial) =>
+                Effect.flatMap(backgroundSinkWork, (background) =>
+                  background || draft === undefined
+                    ? checkpoint.get(schema, initial)
+                    : decodeSinkState(schema, draft.state),
+                ),
+              save: (schema, state) =>
+                Effect.flatMap(backgroundSinkWork, (background) =>
+                  background
+                    ? checkpoint.save(schema, state)
+                    : encodeSinkState(schema, state).pipe(
+                        Effect.tap((encoded) =>
+                          Effect.sync(() => {
+                            draft = {
+                              formatVersion: sinkCheckpointFormatVersion,
+                              updatedAtMs: Date.now(),
+                              state: encoded,
+                            };
+                          }),
+                        ),
+                        Effect.asVoid,
+                      ),
+                ),
+            };
             const rawBatch: EDASinkRawDurableBatch = {
               allEvents: fresh,
               events: eventsForSink,
               throughSeq,
             };
-            const context = baseContext(sink.name, staged, publishEphemeral, scope, checkpoint);
+            const context = baseContext(
+              sink.name,
+              staged,
+              publishEphemeral,
+              runnerScope,
+              deliveryCheckpoint,
+            );
             const delivery = Effect.gen(function* () {
               if (sink.durable === undefined) return;
               if (sink.state === "none") return yield* sink.durable.process(rawBatch, context);
@@ -457,23 +582,9 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
                 context,
               );
             });
-            const completed = yield* delivery.pipe(
-              Effect.as(true),
-              Effect.catchCause((cause) => {
-                if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
-                // Skipping would acknowledge a batch whose staged facts never commit: stop instead.
-                const refusal = stagedEventRefusal(cause);
-                if (refusal !== undefined) return Effect.fail(refusal);
-                return Effect.logError("EDA durable sink violated its infallible contract", {
-                  cause: Cause.pretty(cause),
-                  sink: sink.name,
-                }).pipe(Effect.as(false));
-              }),
-            );
-            if (completed && staged.length > 0) {
-              yield* annotateEdaSpan({ "eda.sink.staged_events": staged.length });
-              yield* appendDurableBatch(staged);
-            }
+            const ack = yield* delivery;
+            if (ack?._tag === "Halt") return yield* Effect.fail(ack);
+            yield* annotateEdaSpan({ "eda.sink.staged_events": staged.length });
           }).pipe(
             Effect.withSpan("agent.sink.drain", {
               attributes: {
@@ -487,7 +598,22 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
           );
         }
 
-        yield* commitSinkCheckpoint(checkpointStore, sinkName, checkpointRef, throughSeq);
+        yield* SynchronizedRef.modifyEffect(checkpointRef, (previous) =>
+          Effect.gen(function* () {
+            const payload = draft ?? previous.payload;
+            if (
+              atomic &&
+              appendWithCheckpoint !== undefined &&
+              (staged.length > 0 || draft !== undefined)
+            ) {
+              yield* appendWithCheckpoint(staged, { sinkName, afterSeq: throughSeq, payload });
+            } else {
+              if (staged.length > 0) yield* appendDurableBatch(staged);
+              yield* checkpointStore.commit(sinkName, throughSeq, payload);
+            }
+            return [undefined, { afterSeq: throughSeq, payload }] as const;
+          }),
+        );
         yield* Ref.set(cursorRef, throughSeq);
         yield* Ref.set(state, nextProjection);
       });
@@ -513,7 +639,7 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
         if (sink.ephemeral === undefined) return;
         if (sink.state !== "none") yield* ensureProjection();
         yield* sink.ephemeral
-          .process(event, baseContext(sink.name, [], publishEphemeral, scope, checkpoint))
+          .process(event, baseContext(sink.name, [], publishEphemeral, runnerScope, checkpoint))
           .pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
@@ -543,6 +669,9 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
           yield* Effect.yieldNow;
         }),
       ).pipe(
+        Effect.catchTag("Halt", (halt) =>
+          Effect.logWarning("EDA durable sink halted", { sink: sink.name, reason: halt.reason }),
+        ),
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.failCause(cause)
@@ -554,7 +683,15 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
       );
 
       return {
-        runLoop,
+        runLoop: runLoop.pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              const i = deliveries.findIndex((d) => d.inbox === inbox);
+              if (i >= 0) deliveries.splice(i, 1);
+              yield* Scope.close(runnerScope, Exit.void);
+            }),
+          ),
+        ),
         initialization:
           sink.state === "none"
             ? "raw"
@@ -635,21 +772,6 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
     } satisfies EDASinkRegistryShape;
   });
 
-/** The `stageDurable` refusal a sink let escape, as a failure or (through `orDie`) a defect. */
-const stagedEventRefusal = (
-  cause: Cause.Cause<unknown>,
-): SessionCommandAdmissionConflict | undefined => {
-  for (const reason of cause.reasons) {
-    const value = Cause.isFailReason(reason)
-      ? reason.error
-      : Cause.isDieReason(reason)
-        ? reason.defect
-        : undefined;
-    if (value instanceof SessionCommandAdmissionConflict) return value;
-  }
-  return undefined;
-};
-
 const makeSinkCheckpoint = (
   store: SinkCheckpointStoreShape,
   sinkName: EDASinkName,
@@ -686,24 +808,6 @@ const makeSinkCheckpoint = (
       }),
     ),
 });
-
-const commitSinkCheckpoint = (
-  store: SinkCheckpointStoreShape,
-  sinkName: EDASinkName,
-  checkpointRef: SynchronizedRef.SynchronizedRef<StoredSinkCheckpoint>,
-  afterSeq: SequenceNumber,
-): Effect.Effect<void, EDASessionStoreError> =>
-  SynchronizedRef.modifyEffect(checkpointRef, (checkpoint) =>
-    store.commit(sinkName, afterSeq, checkpoint.payload).pipe(
-      Effect.as([
-        undefined,
-        {
-          afterSeq,
-          payload: checkpoint.payload,
-        },
-      ] as const),
-    ),
-  );
 
 const serializedSinkState = (payload: unknown): SerializedSinkState | undefined => {
   if (

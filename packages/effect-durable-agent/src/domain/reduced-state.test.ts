@@ -1,3 +1,9 @@
+import * as Effect from "effect/Effect";
+import { Atom } from "effect/reactivity";
+import { makeEdaTestLayer } from "../testkit/layers";
+import { SessionState } from "../services/session-state";
+import { sessionAtoms } from "../services/session-atoms";
+import { decodeDurableEventSync } from "../types/events/durable";
 import { makeRootEDAEventTrace } from "../types/tracing";
 import { assert } from "@effect/vitest";
 import * as Prompt from "effect/ai/Prompt";
@@ -124,6 +130,201 @@ const activeInferenceEvents = () => [
 ];
 
 describe("reduced-state", () => {
+  it("shares untouched maps and queue references across incremental folds", () => {
+    const entries = activeInferenceEvents();
+    const previous = reduceCommittedEvents(entries.slice(0, 6));
+    const tool = foldReducedState(previous, entries.slice(6));
+    expect(tool.toolCalls).not.toBe(previous.toolCalls);
+    for (const key of [
+      "commands",
+      "messages",
+      "runs",
+      "turns",
+      "inferences",
+      "compactions",
+      "stopRequests",
+      "recoveryContinuations",
+      "commandQueues",
+    ] as const)
+      expect(tool[key]).toBe(previous[key]);
+    const app = foldReducedState(tool, [
+      {
+        position: durablePosition(SequenceNumber.make(9)),
+        event: decodeDurableEventSync({
+          ...committed(9, "CommandStarted", { commandId: COMMAND_ID }).event,
+          namespace: "app",
+          type: "Changed",
+        }),
+      },
+    ]);
+    expect(app.toolCalls).toBe(tool.toolCalls);
+    expect(app.commandQueues).toBe(tool.commandQueues);
+    expect(previous.toolCalls.size).toBe(0);
+  });
+
+  it.each([false, true])(
+    "keeps active lifecycle records across context rebase while pruning completed history (v8 checkpoint %s)",
+    async (checkpointed) => {
+      const COMPLETED_COMMAND_ID = CommandId.make(uuid(0xa101));
+      const COMPLETED_RUN_ID = RunId.make(uuid(0xa102));
+      const completedCommand = new SubmitMessageCommand({
+        commandId: COMPLETED_COMMAND_ID,
+        disposition: "queue",
+        content: [Prompt.textPart({ text: "finished" })],
+      });
+      const prefix = [
+        committed(1, "CommandAdmitted", { command: completedCommand }),
+        committed(2, "CommandStarted", { commandId: COMPLETED_COMMAND_ID }),
+        committed(3, "RunStarted", {
+          runId: COMPLETED_RUN_ID,
+          commandIds: [COMPLETED_COMMAND_ID],
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }),
+        committed(4, "RunCompleted", { runId: COMPLETED_RUN_ID }),
+        committed(5, "CommandCompleted", { commandId: COMPLETED_COMMAND_ID }),
+        committed(6, "CommandAdmitted", { command }),
+        committed(7, "CommandStarted", { commandId: COMMAND_ID }),
+        committed(8, "RunStarted", {
+          runId: RUN_ID,
+          commandIds: [COMMAND_ID],
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }),
+        committed(9, "ContextRebased", {
+          compactionId: CompactionId.make(uuid(1)),
+          summaryId: SummaryId.make(uuid(2)),
+          contextVersion: ContextVersion.make(1),
+          retainedFromContextSeq: SequenceNumber.make(9),
+        }),
+      ];
+      const layer = makeEdaTestLayer({
+        sessionId: SESSION_ID,
+        seedEvents: prefix.map((entry) => entry.event),
+        wrapStore: (store) => ({
+          ...store,
+          loadReducerCheckpoint: (name) =>
+            checkpointed
+              ? Effect.succeed({
+                  name,
+                  schemaVersion: 8,
+                  throughSeq: SequenceNumber.make(9),
+                  payload: encodeReducedStateCheckpoint(reduceCommittedEvents(prefix)),
+                  updatedAtMs: 1,
+                })
+              : store.loadReducerCheckpoint(name),
+        }),
+      });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const session = yield* SessionState;
+          const legacy = yield* session.snapshot();
+          expect(legacy.commands.has(COMPLETED_COMMAND_ID)).toBe(false);
+          expect(legacy.runs.has(COMPLETED_RUN_ID)).toBe(false);
+          expect(legacy.commands.has(COMMAND_ID)).toBe(true);
+          expect(legacy.runs.has(RUN_ID)).toBe(true);
+          const lifecycle = session.registry.get(sessionAtoms.activeLifecycle);
+          expect(lifecycle.commands.has(COMPLETED_COMMAND_ID)).toBe(false);
+          expect(lifecycle.runs.has(COMPLETED_RUN_ID)).toBe(false);
+          expect(lifecycle.commands.get(COMMAND_ID)?.terminal).toBeUndefined();
+          expect(lifecycle.runs.get(RUN_ID)?.terminal).toBeUndefined();
+        }).pipe(Effect.provide(layer)),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "retains budgets through rebase and replay and deduplicates toolCallId (v8 checkpoint %s)",
+    async (withCheckpoint) => {
+      const PRE_REBASE_REJECT_TURN = TurnId.make(uuid(0xa201));
+      const reject = (n: number, turnId: TurnId = TURN_ID) =>
+        committed(n, "ToolCallRejected", {
+          runId: RUN_ID,
+          turnId,
+          inferenceId: INFERENCE_ID,
+          toolCallId: ToolCallId.make(uuid(n)),
+          promptPart: Prompt.toolResultPart({
+            id: "r" + n,
+            name: "oops",
+            isFailure: true,
+            providerExecuted: false,
+            result: { message: "invalid", reason: "invalid-params", modelFeedback: "try again" },
+          }),
+        });
+      const prefix = [
+        ...activeInferenceEvents(),
+        committed(9, "ToolCallCompleted", {
+          toolCallId: TOOL_CALL_ID,
+          promptPart: Prompt.toolResultPart({
+            id: "tool-1",
+            name: "noop",
+            isFailure: false,
+            providerExecuted: false,
+            result: {},
+          }),
+        }),
+        reject(10, PRE_REBASE_REJECT_TURN),
+        committed(11, "ContextRebased", {
+          compactionId: CompactionId.make(uuid(1)),
+          summaryId: SummaryId.make(uuid(2)),
+          contextVersion: ContextVersion.make(1),
+          retainedFromContextSeq: SequenceNumber.make(11),
+        }),
+      ];
+      // Duplicate creation of the same toolCallId must not inflate the run's budget.
+      const duplicateCreate = committed(12, "ToolCallCreated", {
+        runId: RUN_ID,
+        turnId: TURN_ID,
+        inferenceId: INFERENCE_ID,
+        toolCallId: TOOL_CALL_ID,
+        promptPart: Prompt.toolCallPart({
+          id: "tool-1-dup",
+          name: "noop",
+          params: {},
+          providerExecuted: false,
+        }),
+      });
+      const layer = makeEdaTestLayer({
+        sessionId: SESSION_ID,
+        seedEvents: [...prefix, duplicateCreate, reject(13), reject(14)].map((e) => e.event),
+        wrapStore: (store) => ({
+          ...store,
+          loadReducerCheckpoint: (name) =>
+            withCheckpoint
+              ? Effect.succeed({
+                  name,
+                  schemaVersion: 8,
+                  throughSeq: SequenceNumber.make(11),
+                  payload: encodeReducedStateCheckpoint(reduceCommittedEvents(prefix)),
+                  updatedAtMs: 1,
+                })
+              : store.loadReducerCheckpoint(name),
+        }),
+      });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const session = yield* SessionState;
+          expect(reduceCommittedEvents(prefix).toolCalls.has(TOOL_CALL_ID)).toBe(false);
+          const budgets = session.registry.get(sessionAtoms.runBudgets);
+          expect(budgets.get(RunId.make(RUN_ID))).toEqual({
+            createdToolCallIds: new Set([TOOL_CALL_ID]),
+            toolCalls: 1,
+            rejectedTurnIds: new Set([PRE_REBASE_REJECT_TURN, TURN_ID]),
+          });
+          yield* session.appendDurable(
+            committed(15, "RunInterrupted", { runId: RUN_ID, reason: "stop" }).event,
+          );
+          expect(session.registry.get(sessionAtoms.runBudgets).size).toBe(0);
+          expect(budgets.size).toBe(1);
+        }).pipe(Effect.provide(layer)),
+      );
+    },
+  );
+
+  it("exposes read-only sessionAtoms handles that cannot be written externally", () => {
+    for (const handle of Object.values(sessionAtoms)) {
+      expect(Atom.isWritable(handle)).toBe(false);
+    }
+  });
+
   it("uses the current checkpoint schema version", () => {
     assert.strictEqual(frameworkReducedStateReducerSchemaVersion, 8);
   });

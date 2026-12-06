@@ -106,6 +106,11 @@ export interface EDAToolExecutionContext {
   };
 }
 
+export class EDACurrentToolExecutionContext extends Context.Service<
+  EDACurrentToolExecutionContext,
+  EDAToolExecutionContext
+>()("@effect-durable-agent/CurrentToolExecutionContext") {}
+
 /** Registry contract used by model streaming and post-finish tool execution. */
 export interface EDAToolRegistryShape {
   /** Look up the parameter schema for a registered tool name. */
@@ -135,13 +140,15 @@ export const makeEDAToolkit = <const Tools extends ReadonlyArray<Tool.Any>>(
 const makeToolRegistry = (toolkit: EDAModelToolkit | undefined): EDAToolRegistryShape => ({
   getParamsSchema: (toolName) => Effect.succeed(toolkit?.tools[toolName]?.parametersSchema),
   getModelToolkit: () => Effect.succeed(toolkit),
-  execute: (toolName, params, _context) =>
+  execute: (toolName, params, context) =>
     Effect.gen(function* () {
       if (toolkit === undefined || toolkit.tools[toolName] === undefined) {
         return yield* Effect.fail(new Error(`No handler registered for tool ${toolName}`));
       }
 
-      const results = yield* (yield* toolkit.handle(toolName, params)).pipe(Stream.runCollect);
+      const results = yield* (yield* toolkit.handle(toolName, params, context.toolCallId)).pipe(
+        Stream.runCollect,
+      );
       const final = Array.from(results)
         .filter((result) => !result.preliminary)
         .at(-1);
@@ -152,7 +159,10 @@ const makeToolRegistry = (toolkit: EDAModelToolkit | undefined): EDAToolRegistry
         return yield* Effect.fail(final.result);
       }
       return final.encodedResult;
-    }) as Effect.Effect<unknown, unknown>,
+    }).pipe(Effect.provideService(EDACurrentToolExecutionContext, context)) as Effect.Effect<
+      unknown,
+      unknown
+    >,
 });
 
 const toolkitFromSchemas = (

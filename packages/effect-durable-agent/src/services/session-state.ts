@@ -1,3 +1,19 @@
+import {
+  Middleware,
+  decorate,
+  type EDARunStartDecision,
+  type EDATurnContinuation,
+} from "./middleware";
+import { AtomRegistry } from "effect/reactivity";
+import {
+  emptyRunBudgets,
+  foldRunBudgets,
+  oldestOpenRunReplayAfterSeq,
+  publishSessionAtoms,
+  sessionAtoms,
+  type RunBudgets,
+  type EDASessionRegistry,
+} from "./session-atoms";
 import { CommandAdmittedEvent } from "../types/events";
 import { durableEventEnvelope } from "../types/events/durable";
 import * as Cause from "effect/Cause";
@@ -29,7 +45,7 @@ import {
   classifyRecoverableWork,
   decodeReducedStateCheckpoint,
   encodeReducedStateCheckpoint,
-  foldReducedState,
+  foldFrameworkBatch,
   frameworkReducedStateReducerName,
   frameworkReducedStateReducerSchemaVersion,
   initialReducedState,
@@ -92,6 +108,7 @@ import {
   type EDAReducerCheckpoint,
   type EDASessionStoreShape,
   type SaveReducerCheckpointInput,
+  type SinkCursorCommit,
 } from "./session-store";
 import { CompactionRunner } from "./compaction";
 import { EventFactory } from "./event-factory";
@@ -166,14 +183,12 @@ interface SessionStateData {
   readonly ephemeral: EphemeralAnchorState;
 }
 
-interface HydratedFrameworkReducedState {
+interface HydratedSessionState {
   readonly state: ReducedState;
-  readonly checkpointSeq: SequenceNumber;
-}
-
-interface HydratedAppReducerStates {
-  readonly states: EDAReducerStateSnapshot;
-  readonly checkpointSeq?: SequenceNumber;
+  readonly budgets: RunBudgets;
+  readonly frameworkCheckpointSeq: SequenceNumber;
+  readonly reducerStates: EDAReducerStateSnapshot;
+  readonly appCheckpointSeq?: SequenceNumber;
 }
 
 interface ReducerCheckpointSnapshot {
@@ -194,6 +209,7 @@ export interface SessionStateSnapshotData {
 }
 
 interface StartTurnInput {
+  readonly extraEvents?: ReadonlyArray<DurableEventEnvelope>;
   readonly commandId: CommandId;
   readonly commandStarted: CommittedDurableEvent;
   readonly inputMessageIds: ReadonlyArray<MessageId>;
@@ -340,6 +356,8 @@ export type EDASubmittable = EDACommand | DurableEventEnvelope;
 
 /** Internal live-process authority for commands, durable writes, and scheduling. */
 export interface SessionStateShape extends SessionEventSink {
+  readonly registry: EDASessionRegistry;
+  readonly sessionAtoms: typeof sessionAtoms;
   /** Trusted permission entrypoint, serialized with control actions and revalidated before commit. */
   readonly grantRun: (
     command: GrantRunCommand,
@@ -450,19 +468,23 @@ const makeLiveSessionState = Effect.gen(function* () {
   const schedulingWakeup = yield* RunSchedulingWakeup;
   const reducerRegistry = yield* EDAReducerRegistry;
   const sinkRegistry = yield* EDASinkRegistry;
+  const policies = (yield* Middleware).policyMiddleware ?? [];
+  const dispatchHooks = policies.flatMap((p) => p.wrapDispatch ?? []);
+  const startHooks = policies.flatMap((p) => p.wrapRunStart ?? []);
+  const continuationHooks = policies.flatMap((p) => p.wrapTurnContinuation ?? []);
+  let dispatchDeferred = false;
   const appEventAdmission = makeAppEventAdmission(yield* RegisteredAppEvents);
   const deciders = yield* EDADeciderRegistry;
-  const { hydrated, hydratedReducerStates } = yield* Effect.gen(function* () {
-    const hydrated = yield* hydrateFrameworkReducedState(store);
-    const hydratedReducerStates = yield* hydrateAppReducerStates(store, reducerRegistry.reducers);
+  const hydrated = yield* Effect.gen(function* () {
+    const result = yield* hydrateSessionState(store, reducerRegistry.reducers);
     yield* Effect.annotateCurrentSpan({
-      "eda.seq.head": hydrated.state.lastSeq,
-      "eda.checkpoint.framework_seq": hydrated.checkpointSeq,
-      ...(hydratedReducerStates.checkpointSeq === undefined
+      "eda.seq.head": result.state.lastSeq,
+      "eda.checkpoint.framework_seq": result.frameworkCheckpointSeq,
+      ...(result.appCheckpointSeq === undefined
         ? {}
-        : { "eda.checkpoint.app_min_seq": hydratedReducerStates.checkpointSeq }),
+        : { "eda.checkpoint.app_min_seq": result.appCheckpointSeq }),
     });
-    return { hydrated, hydratedReducerStates };
+    return result;
   }).pipe(
     Effect.withSpan("agent.session.hydrate", {
       attributes: {
@@ -477,12 +499,24 @@ const makeLiveSessionState = Effect.gen(function* () {
       hydrated.state.runSchedulingRequest.deliveredSeq === undefined,
   );
   const startupRecoveryCheckpointSeq =
-    hydratedReducerStates.checkpointSeq === undefined
-      ? hydrated.checkpointSeq
-      : SequenceNumber.make(Math.min(hydrated.checkpointSeq, hydratedReducerStates.checkpointSeq));
+    hydrated.appCheckpointSeq === undefined
+      ? hydrated.frameworkCheckpointSeq
+      : SequenceNumber.make(Math.min(hydrated.frameworkCheckpointSeq, hydrated.appCheckpointSeq));
+  const registry = yield* Effect.acquireRelease(
+    Effect.sync(() => AtomRegistry.make()),
+    (registry) => Effect.sync(() => registry.dispose()),
+  );
+  const reduced = publishSessionAtoms(
+    registry,
+    hydrated.state,
+    true,
+    hydrated.budgets,
+    hydrated.reducerStates,
+    true,
+  );
   const state = yield* Ref.make<SessionStateData>({
-    reduced: hydrated.state,
-    reducerStates: hydratedReducerStates.states,
+    reduced,
+    reducerStates: hydrated.reducerStates,
     ephemeral: {
       anchorSeq: SequenceNumber.make(0),
       lastSubSeq: SubSequenceNumber.make(0),
@@ -618,20 +652,31 @@ const makeLiveSessionState = Effect.gen(function* () {
       const current = yield* Ref.get(state);
       // A batch can resolve two entries to one position (a repeated `eventId` or dedupe key);
       // fold and publish each position once so live state stays the fold of the log.
-      const fresh = Array.from(
-        new Map(
-          committed
-            .filter((entry) => entry.position.seq > current.reduced.lastSeq)
-            .map((entry) => [entry.position.seq, entry] as const),
-        ).values(),
-      ).sort((a, b) => a.position.seq - b.position.seq);
-
+      const fresh = committed.filter((entry) => entry.position.seq > current.reduced.lastSeq);
+      // New rows are usually in strict append order. Only a dedupe hit can put the same
+      // position earlier in this batch; sort and compact that exceptional case in place.
+      if (fresh.some((entry, i) => i > 0 && entry.position.seq <= fresh[i - 1]!.position.seq)) {
+        fresh.sort((a, b) => a.position.seq - b.position.seq);
+        let unique = 0;
+        for (const entry of fresh) {
+          if (unique === 0 || fresh[unique - 1]!.position.seq !== entry.position.seq)
+            fresh[unique++] = entry;
+        }
+        fresh.length = unique;
+      }
       if (fresh.length === 0) {
         return undefined;
       }
 
-      const nextReduced = foldReducedState(current.reduced, fresh);
+      const folded = foldFrameworkBatch(current.reduced, fresh, { skipCommandQueues: true });
       const nextReducerStates = reducerRegistry.reduce(current.reducerStates, fresh);
+      const nextReduced = publishSessionAtoms(
+        registry,
+        folded.state,
+        folded.queuesDirty,
+        foldRunBudgets(registry.get(sessionAtoms.runBudgets), fresh),
+        nextReducerStates,
+      );
       yield* Ref.set(state, {
         reduced: nextReduced,
         reducerStates: nextReducerStates,
@@ -667,16 +712,18 @@ const makeLiveSessionState = Effect.gen(function* () {
    */
   const commitDurableEntriesWithinGate = Effect.fn(function* (
     entries: ReadonlyArray<DurableAppendEntry>,
+    checkpoint?: SinkCursorCommit,
   ) {
-    if (entries.length === 0) {
+    if (entries.length === 0 && checkpoint === undefined) {
       return [];
     }
     yield* annotateEdaSpan(eventBatchAttributes(entries.map((entry) => entry.event)));
-    const committed = yield* store.append({ entries });
+    const committed = yield* store.append({ entries }, checkpoint);
     yield* annotateEdaSpan(committedBatchAttributes(committed));
     const published = yield* publishFreshDurables(committed);
     if (published !== undefined) {
       yield* sinkRegistry.notifyDurableHeadAdvanced(published.head);
+      if (dispatchDeferred) yield* Queue.offer(ingressSignals, undefined);
     }
     return committed;
   });
@@ -1088,6 +1135,8 @@ const makeLiveSessionState = Effect.gen(function* () {
   const initialize = (input: SessionRunInput) => commitInitialSystemPrompt(input.systemPrompt);
 
   const sessionApi: SessionStateShape = {
+    registry,
+    sessionAtoms,
     grantRun: (command, input) => grantRun(command, input),
     retryRunSchedulingDelivery: () => retryRunSchedulingDelivery(),
     initialize,
@@ -1196,11 +1245,15 @@ const makeLiveSessionState = Effect.gen(function* () {
       return yield* appendDurable(event);
     });
 
-  const completeRunAndCommand = (commandId: CommandId, runId: RunId) =>
+  const completeRunAndCommand = (
+    commandId: CommandId,
+    runId: RunId,
+    extraEvents: ReadonlyArray<DurableEventEnvelope> = [],
+  ) =>
     Effect.gen(function* () {
       const runCompleted = yield* events.runCompleted({ runId });
       const commandCompleted = yield* events.commandCompleted({ commandId });
-      const committed = yield* appendDurableBatch([runCompleted, commandCompleted]);
+      const committed = yield* appendDurableBatch([...extraEvents, runCompleted, commandCompleted]);
       return SessionCommandCompleted.make({ committed: committed.at(-1)! });
     });
 
@@ -1208,6 +1261,7 @@ const makeLiveSessionState = Effect.gen(function* () {
     commandId: CommandId,
     runId: RunId,
     error: TurnFailedEvent["payload"]["error"],
+    extraEvents: ReadonlyArray<DurableEventEnvelope> = [],
   ) =>
     Effect.gen(function* () {
       const runFailed = yield* events.runFailed({ runId, error });
@@ -1226,7 +1280,12 @@ const makeLiveSessionState = Effect.gen(function* () {
           }),
         );
       }
-      const committed = yield* appendDurableBatch([runFailed, commandFailed, ...resumeEvents]);
+      const committed = yield* appendDurableBatch([
+        ...extraEvents,
+        runFailed,
+        commandFailed,
+        ...resumeEvents,
+      ]);
       return SessionCommandFailed.make({ committed: committed.at(-1)! });
     });
 
@@ -1385,13 +1444,15 @@ const makeLiveSessionState = Effect.gen(function* () {
 
   const startTurn = Effect.fn(function* (input: StartTurnInput) {
     const turnId = yield* ids.makeTurnId();
-    const started = yield* appendDurable(
+    const startedBatch = yield* appendDurableBatch([
+      ...(input.extraEvents ?? []),
       yield* events.turnStarted({
         runId: input.runId,
         turnId,
         ...(input.inputMessageIds.length === 0 ? {} : { inputMessageIds: input.inputMessageIds }),
       }),
-    );
+    ]);
+    const started = startedBatch.at(-1)!;
     const promptState = yield* currentData();
     const prompt = yield* buildEDAPrompt(promptProjector, {
       sessionId: sessionContext.sessionId,
@@ -1399,16 +1460,15 @@ const makeLiveSessionState = Effect.gen(function* () {
       reducerStates: promptState.reducerStates,
       context: yield* contextProjectionFor(promptState.reduced),
     });
-    const current = promptState.reduced;
-    const remainingToolCalls = remainingToolCallsForRun(
-      current,
-      input.runId,
-      input.maxToolCallsPerRun ?? defaultMaxToolCallsPerRun,
+    const budget = registry.get(sessionAtoms.runBudgets).get(input.runId);
+    const remainingToolCalls = NonNegativeInt.make(
+      Math.max(
+        0,
+        (input.maxToolCallsPerRun ?? defaultMaxToolCallsPerRun) - (budget?.toolCalls ?? 0),
+      ),
     );
-    const remainingToolRejectionCorrections = remainingToolRejectionCorrectionsForRun(
-      current,
-      input.runId,
-      NonNegativeInt.make(maxToolRejectionCorrections),
+    const remainingToolRejectionCorrections = NonNegativeInt.make(
+      Math.max(0, maxToolRejectionCorrections - (budget?.rejectedTurnIds.size ?? 0)),
     );
     yield* annotateEdaSpan({
       "eda.command.id": input.commandId,
@@ -1536,6 +1596,118 @@ const makeLiveSessionState = Effect.gen(function* () {
     return SessionNoRunnableCommand.make({ reason: "awaiting-run-authorization" });
   });
 
+  const policyContext = () => ({
+    sessionId: sessionContext.sessionId,
+    state: registry.get(sessionAtoms.reducedState),
+    reducerStates: registry.get(sessionAtoms.reducerStates),
+    registry,
+  });
+  const runStartPolicy = (input: {
+    readonly commandId: CommandId;
+    readonly command: EDACommand;
+    readonly runId: RunId;
+    readonly modelSelection: ModelSelectionPayload;
+    readonly inputMessageIds: ReadonlyArray<MessageId>;
+  }) =>
+    decorate(startHooks, { ...policyContext(), ...input }, (): EDARunStartDecision => ({
+      _tag: "StartRun",
+    }));
+  const admitPolicyEvents = Effect.fnUntraced(function* (
+    hookName: string,
+    extra: ReadonlyArray<DurableEventEnvelope> | undefined,
+  ): Effect.fn.Return<Result.Result<ReadonlyArray<AdmittedAppEvent>, string>> {
+    if (extra === undefined || extra.length === 0) return Result.succeed([]);
+    const admitted: Array<AdmittedAppEvent> = [];
+    for (const event of extra) {
+      const result = appEventAdmission.admit(event);
+      if (Result.isFailure(result)) {
+        const conflict = appEventConflict(result.failure);
+        yield* Effect.logError("EDA policy middleware returned an inadmissible app event", {
+          hook: hookName,
+          code: conflict.code,
+          message: conflict.message,
+          namespace: event.namespace,
+          type: event.type,
+        });
+        return Result.fail(conflict.message);
+      }
+      admitted.push(result.success);
+    }
+    return Result.succeed(admitted);
+  });
+  const skippedRunEvents = Effect.fnUntraced(function* (
+    decision: Exclude<EDARunStartDecision, { _tag: "StartRun" }>,
+    commandId: CommandId,
+    messageIds: ReadonlyArray<MessageId>,
+  ) {
+    const admitted = yield* admitPolicyEvents("wrapRunStart", decision.events);
+    const retired = yield* Effect.forEach(messageIds, (messageId) =>
+      events.userMessageCancelled({ messageId, commandId, reason: "user-cancel" }),
+    );
+    if (Result.isFailure(admitted)) {
+      const terminal = yield* events.commandCancelled({
+        commandId,
+        reason: `Policy middleware rejected app event: ${admitted.failure}`,
+      });
+      return [...retired, terminal];
+    }
+    const terminal =
+      decision._tag === "CompleteCommand"
+        ? yield* events.commandCompleted({ commandId })
+        : yield* events.commandCancelled({ commandId, reason: decision.reason });
+    return [...admitted.success, ...retired, terminal];
+  });
+  // Re-read app state after acquiring the write gate. The decision's facts and its
+  // command or run boundary share the same SQLite transaction.
+  const commitRunStart = (
+    commandId: CommandId,
+    command: EDACommand,
+    runId: RunId,
+    modelSelection: ModelSelectionPayload,
+    messageIds: ReadonlyArray<MessageId>,
+    batch: ReadonlyArray<DurableEventEnvelope>,
+  ) =>
+    withAppendGate(
+      Effect.gen(function* () {
+        const decision = runStartPolicy({
+          commandId,
+          command,
+          runId,
+          modelSelection,
+          inputMessageIds: messageIds,
+        });
+        let entries: ReadonlyArray<DurableEventEnvelope>;
+        let terminalTag: "StartRun" | "CompleteCommand" | "CancelCommand" = decision._tag;
+        if (decision._tag === "StartRun") {
+          const admitted = yield* admitPolicyEvents("wrapRunStart", decision.events);
+          if (Result.isSuccess(admitted)) {
+            entries = [...batch, ...admitted.success];
+          } else {
+            terminalTag = "CancelCommand";
+            const retired = yield* Effect.forEach(messageIds, (messageId) =>
+              events.userMessageCancelled({ messageId, commandId, reason: "user-cancel" }),
+            );
+            const cancelled = yield* events.commandCancelled({
+              commandId,
+              reason: `Policy middleware rejected app event: ${admitted.failure}`,
+            });
+            entries = [batch[0]!, ...retired, cancelled];
+          }
+        } else {
+          entries = [batch[0]!, ...(yield* skippedRunEvents(decision, commandId, messageIds))];
+        }
+        const committed = yield* commitDurableEntriesWithinGate(
+          entries.map((event) => ({ event })),
+        );
+        if (terminalTag === "StartRun") return { started: committed[0]! };
+        const last = committed.at(-1)!;
+        const outcome =
+          terminalTag === "CompleteCommand"
+            ? SessionCommandCompleted.make({ committed: last })
+            : SessionCommandCancelled.make({ committed: last });
+        return { started: committed[0]!, outcome };
+      }),
+    );
   const startSubmitCommand = Effect.fn(function* (
     command: DispatchCommandCandidate,
     input: SessionRunInput,
@@ -1586,14 +1758,21 @@ const makeLiveSessionState = Effect.gen(function* () {
           modelSelection: input.modelSelection,
           trace: activeRunTrace.runTrace,
         });
-        const startedEvents = yield* appendDurableBatch([
-          commandStarted,
-          ...(userMessage === undefined ? [] : [userMessage]),
-          runStarted,
-        ]);
+        const result = yield* commitRunStart(
+          commandId,
+          submit,
+          runId,
+          input.modelSelection,
+          submittedMessage === undefined ? [] : [messageId],
+          [commandStarted, ...(userMessage === undefined ? [] : [userMessage]), runStarted],
+        );
+        if (result.outcome !== undefined) {
+          yield* Scope.close(activeRunTrace.runScope, Exit.void);
+          return { started: result.started, outcome: result.outcome };
+        }
         return yield* startTurn({
           commandId,
-          commandStarted: startedEvents[0]!,
+          commandStarted: result.started,
           inputMessageIds: [messageId],
           runId,
           modelSelection: input.modelSelection,
@@ -1649,10 +1828,21 @@ const makeLiveSessionState = Effect.gen(function* () {
           modelSelection: input.modelSelection,
           trace: activeRunTrace.runTrace,
         });
-        const started = yield* appendDurableBatch([commandStarted, runStarted]);
+        const result = yield* commitRunStart(
+          command.commandId,
+          command.command,
+          runId,
+          input.modelSelection,
+          pending.map((m) => m.messageId),
+          [commandStarted, runStarted],
+        );
+        if (result.outcome !== undefined) {
+          yield* Scope.close(activeRunTrace.runScope, Exit.void);
+          return { started: result.started, outcome: result.outcome };
+        }
         return yield* startTurn({
           commandId: command.commandId,
-          commandStarted: started[0]!,
+          commandStarted: result.started,
           inputMessageIds: pending.map((message) => message.messageId),
           runId,
           modelSelection: input.modelSelection,
@@ -1760,6 +1950,39 @@ const makeLiveSessionState = Effect.gen(function* () {
                         : undefined;
                     if (revalidated?._tag !== "Grantable") return undefined;
                     const inputMessageIds = [...revalidated.inputMessageIds];
+                    const policy = runStartPolicy({
+                      commandId: command.commandId,
+                      command: admitted,
+                      runId,
+                      modelSelection,
+                      inputMessageIds,
+                    });
+                    const policyAdmitted =
+                      policy._tag === "StartRun"
+                        ? yield* admitPolicyEvents("wrapRunStart", policy.events)
+                        : undefined;
+                    if (policy._tag !== "StartRun" || Result.isFailure(policyAdmitted!)) {
+                      const effectiveDecision: Exclude<EDARunStartDecision, { _tag: "StartRun" }> =
+                        policy._tag !== "StartRun"
+                          ? policy
+                          : {
+                              _tag: "CancelCommand",
+                              reason: `Policy middleware rejected app event: ${(policyAdmitted as Result.Failure<ReadonlyArray<AdmittedAppEvent>, string>).failure}`,
+                            };
+                      const skipped = yield* skippedRunEvents(
+                        effectiveDecision,
+                        command.commandId,
+                        inputMessageIds,
+                      );
+                      const invalidated = yield* events.runSchedulingInvalidated({
+                        requestId: grant.requestId,
+                        reason: "ineligible",
+                      });
+                      yield* commitDurableEntriesWithinGate(
+                        [invalidated, ...skipped].map((event) => ({ event })),
+                      );
+                      return undefined;
+                    }
                     const batch: Array<DurableEventEnvelope> = [];
                     let commandStarted: CommittedDurableEvent | undefined;
                     if (request.work._tag === "Recovery") {
@@ -1826,6 +2049,9 @@ const makeLiveSessionState = Effect.gen(function* () {
                         }),
                       );
                     }
+                    if (policyAdmitted !== undefined && Result.isSuccess(policyAdmitted)) {
+                      batch.push(...policyAdmitted.success);
+                    }
                     const committed = yield* commitDurableEntriesWithinGate(
                       batch.map((event) => ({ event })),
                     );
@@ -1836,6 +2062,8 @@ const makeLiveSessionState = Effect.gen(function* () {
                   }),
                 );
                 if (started === undefined) {
+                  yield* reconcileSchedulingWakeup();
+                  yield* wakeAfterCommandAdmission();
                   yield* Scope.close(trace.runScope, Exit.void);
                   return { _tag: "Stale" } as const;
                 }
@@ -2199,10 +2427,46 @@ const makeLiveSessionState = Effect.gen(function* () {
         }),
       );
     }
-    const continuationRunId =
+    let continuationRunId =
       plan.continuation === undefined || resolution?._tag === "Deferred"
         ? undefined
         : yield* ids.makeRunId();
+    if (plan.continuation && continuationRunId !== undefined) {
+      const owner = plan.continuation.command.commandId;
+      const ownerCommand = plan.continuation.command.command;
+      if (ownerCommand !== undefined) {
+        const decision = runStartPolicy({
+          commandId: owner,
+          command: ownerCommand,
+          runId: continuationRunId,
+          modelSelection: input.modelSelection,
+          inputMessageIds: plan.continuation.inputMessageIds,
+        });
+        if (decision._tag === "StartRun") {
+          const admitted = yield* admitPolicyEvents("wrapRunStart", decision.events);
+          if (Result.isSuccess(admitted)) {
+            recoveryEvents.push(...admitted.success);
+          } else {
+            recoveryEvents.push(
+              ...(yield* skippedRunEvents(
+                {
+                  _tag: "CancelCommand",
+                  reason: `Policy middleware rejected app event: ${admitted.failure}`,
+                },
+                owner,
+                plan.continuation.inputMessageIds,
+              )),
+            );
+            continuationRunId = undefined;
+          }
+        } else {
+          recoveryEvents.push(
+            ...(yield* skippedRunEvents(decision, owner, plan.continuation.inputMessageIds)),
+          );
+          continuationRunId = undefined;
+        }
+      }
+    }
     const continuationRunTrace =
       plan.continuation === undefined || continuationRunId === undefined
         ? undefined
@@ -2654,15 +2918,46 @@ const makeLiveSessionState = Effect.gen(function* () {
       }
       case "TurnRunCompleted": {
         const current = yield* currentReduced();
-        const continuation = decideRunContinuation({
+        const ctx = {
+          ...policyContext(),
+          commandId: active.commandId,
           runId: active.runId,
           turnId: active.turnId,
-          state: current,
-          maxToolRejectionCorrections,
-        });
+        };
+        const continuation: EDATurnContinuation = decorate(
+          continuationHooks,
+          ctx,
+          (): EDATurnContinuation =>
+            decideRunContinuation({
+              runId: active.runId,
+              turnId: active.turnId,
+              state: current,
+              maxToolRejectionCorrections,
+              rejectedTurnCount:
+                registry.get(sessionAtoms.runBudgets).get(active.runId)?.rejectedTurnIds.size ?? 0,
+            }),
+        );
+        const admitted = yield* admitPolicyEvents("wrapTurnContinuation", continuation.events);
+        if (Result.isFailure(admitted)) {
+          const failureError = FailurePayload.make({
+            code: "policy.invalid_event",
+            message: `Policy middleware rejected app event: ${admitted.failure}`,
+          });
+          const outcome = yield* failRunAndCommandWithError(
+            active.commandId,
+            active.runId,
+            failureError,
+          );
+          yield* Ref.set(executionState, { _tag: "Idle" });
+          yield* maybeCompactAtBoundary();
+          yield* Scope.close(active.runScope, Exit.fail(new Error(failureError.message)));
+          return { started: active.commandStarted, outcome } satisfies SessionCommandResult;
+        }
+        const extraEvents = admitted.success;
         switch (continuation._tag) {
           case "ContinueWithSteering":
             return yield* startTurn({
+              extraEvents,
               commandId: active.commandId,
               commandStarted: active.commandStarted,
               inputMessageIds: continuation.steerings.map((steering) => steering.messageId),
@@ -2676,6 +2971,7 @@ const makeLiveSessionState = Effect.gen(function* () {
             });
           case "ContinueWithToolFeedback":
             return yield* startTurn({
+              extraEvents,
               commandId: active.commandId,
               commandStarted: active.commandStarted,
               inputMessageIds: [],
@@ -2692,6 +2988,7 @@ const makeLiveSessionState = Effect.gen(function* () {
               active.commandId,
               active.runId,
               continuation.error,
+              extraEvents,
             );
             yield* Ref.set(executionState, { _tag: "Idle" });
             yield* maybeCompactAtBoundary();
@@ -2704,7 +3001,7 @@ const makeLiveSessionState = Effect.gen(function* () {
             return yield* Effect.die(assertNeverError(continuation, "run continuation decision"));
         }
         yield* maybeCompactAtBoundary();
-        const outcome = yield* completeRunAndCommand(active.commandId, active.runId);
+        const outcome = yield* completeRunAndCommand(active.commandId, active.runId, extraEvents);
         yield* Ref.set(executionState, { _tag: "Idle" });
         yield* Scope.close(active.runScope, Exit.void);
         return { started: active.commandStarted, outcome } satisfies SessionCommandResult;
@@ -2745,6 +3042,39 @@ const makeLiveSessionState = Effect.gen(function* () {
     return committed;
   });
 
+  const cancelDispatch = Effect.fnUntraced(function* (
+    commandId: CommandId,
+    reason: string,
+    extraEvents?: ReadonlyArray<DurableEventEnvelope>,
+  ) {
+    const state = yield* currentReduced();
+    const candidate = state.commandQueues.pendingCommands.find(
+      (command) => command.commandId === commandId,
+    );
+    if (!candidate) return SessionNoRunnableCommand.make({ reason: "no-pending-command" });
+    const messages = [
+      ...state.commandQueues.pendingQueue,
+      ...state.commandQueues.pendingSteers,
+      ...state.commandQueues.pausedQueue,
+    ].filter((m) => m.commandId === commandId);
+    const retired = yield* skippedRunEvents(
+      {
+        _tag: "CancelCommand",
+        reason,
+        ...(extraEvents === undefined ? {} : { events: extraEvents }),
+      },
+      commandId,
+      messages.map((m) => m.messageId),
+    );
+    const committed = yield* appendDurableBatch([
+      yield* events.commandStarted({ commandId }),
+      ...retired,
+    ]);
+    return {
+      started: committed[0]!,
+      outcome: SessionCommandCancelled.make({ committed: committed.at(-1)! }),
+    };
+  });
   const drainOneReadyCommand = Effect.fnUntraced(function* (input: SessionRunInput) {
     const execution = yield* inspectExecutionState();
     // A reservation no grant can satisfy would hold the next-run slot from every later message.
@@ -2756,8 +3086,47 @@ const makeLiveSessionState = Effect.gen(function* () {
       return execution.result;
     }
 
+    if (execution === undefined && current.runSchedulingRequest !== undefined) {
+      const control = waitingRunControl(current);
+      if (control === undefined)
+        return SessionNoRunnableCommand.make({ reason: "awaiting-run-authorization" });
+      switch (control.command._tag) {
+        case "CancelPendingMessage":
+          return yield* cancelPendingMessage(control);
+        case "PromotePendingMessage":
+          return yield* promotePendingMessage(control);
+        case "StopTurn": {
+          const committed = yield* interruptWaitingRun(control, "stopped");
+          const started = committed[0];
+          const completed = committed.at(-1);
+          if (started === undefined || completed === undefined)
+            return yield* Effect.die(
+              new Error("Stopping a waiting request must commit its control lifecycle"),
+            );
+          return {
+            started,
+            outcome: SessionCommandCompleted.make({ committed: completed }),
+          } satisfies SessionCommandResult;
+        }
+        case "SubmitMessage":
+          yield* interruptWaitingRun(control, "interrupted");
+          return yield* startSubmitCommand(control, input);
+        default:
+          return SessionNoRunnableCommand.make({ reason: "awaiting-run-authorization" });
+      }
+    }
+
+    const decision =
+      dispatchHooks.length === 0
+        ? decideDispatch(current)
+        : decorate(dispatchHooks, policyContext(), () => decideDispatch(current));
+    dispatchDeferred =
+      decision._tag === "DeferDispatch" ||
+      (decision._tag === "DispatchNoPendingCommand" &&
+        current.commandQueues.pendingCommands.length > 0);
+    if (decision._tag === "CancelDispatch")
+      return yield* cancelDispatch(decision.commandId, decision.reason, decision.events);
     if (execution?._tag === "CompletedTurn") {
-      const decision = decideDispatch(current);
       switch (decision._tag) {
         case "DispatchCancelPendingMessage":
           return yield* cancelPendingMessage(decision.command);
@@ -2790,7 +3159,6 @@ const makeLiveSessionState = Effect.gen(function* () {
     }
 
     if (execution?._tag === "RunningTurn") {
-      const decision = decideDispatch(current);
       switch (decision._tag) {
         case "DispatchCancelPendingMessage":
           return yield* cancelPendingMessage(decision.command);
@@ -2826,37 +3194,9 @@ const makeLiveSessionState = Effect.gen(function* () {
       }
     }
 
-    if (current.runSchedulingRequest !== undefined) {
-      const control = waitingRunControl(current);
-      if (control === undefined)
-        return SessionNoRunnableCommand.make({ reason: "awaiting-run-authorization" });
-      switch (control.command._tag) {
-        case "CancelPendingMessage":
-          return yield* cancelPendingMessage(control);
-        case "PromotePendingMessage":
-          return yield* promotePendingMessage(control);
-        case "StopTurn": {
-          const committed = yield* interruptWaitingRun(control, "stopped");
-          const started = committed[0];
-          const completed = committed.at(-1);
-          if (started === undefined || completed === undefined)
-            return yield* Effect.die(
-              new Error("Stopping a waiting request must commit its control lifecycle"),
-            );
-          return {
-            started,
-            outcome: SessionCommandCompleted.make({ committed: completed }),
-          } satisfies SessionCommandResult;
-        }
-        case "SubmitMessage":
-          yield* interruptWaitingRun(control, "interrupted");
-          return yield* startSubmitCommand(control, input);
-        default:
-          return SessionNoRunnableCommand.make({ reason: "awaiting-run-authorization" });
-      }
-    }
+    if (decision._tag === "DeferDispatch")
+      return SessionNoRunnableCommand.make({ reason: "no-pending-command" });
 
-    const decision = decideDispatch(current);
     switch (decision._tag) {
       case "DispatchBlockedByActiveCommand":
       case "DispatchStopCommand":
@@ -2980,7 +3320,7 @@ const makeLiveSessionState = Effect.gen(function* () {
         );
         return;
       }
-      if (current._tag === "Completed") {
+      if (current._tag === "Completed" && !dispatchDeferred) {
         return;
       }
       yield* waitForIngressSignal();
@@ -3066,6 +3406,13 @@ const makeLiveSessionState = Effect.gen(function* () {
   });
 
   yield* sinkRegistry.startSinkRunners({
+    appendWithCheckpoint: (events, checkpoint) =>
+      withAppendGate(
+        commitDurableEntriesWithinGate(
+          events.map((event) => ({ event })),
+          checkpoint,
+        ),
+      ),
     appendDurableBatch,
     initialProjection: yield* Ref.get(state),
     publishEphemeral: publishEphemeralCore,
@@ -3098,62 +3445,114 @@ const hydrateReducedStateCheckpoint = (
     return state;
   });
 
-const hydrateFrameworkReducedState = (
-  store: EDASessionStoreShape,
-): Effect.Effect<HydratedFrameworkReducedState, EDASessionStoreError> =>
-  Effect.gen(function* () {
-    const checkpoint = yield* store.loadReducerCheckpoint(frameworkReducedStateReducerName);
-    const checkpointState =
-      checkpoint === undefined ||
-      checkpoint.schemaVersion !== frameworkReducedStateReducerSchemaVersion
-        ? initialReducedState
-        : yield* hydrateReducedStateCheckpoint(store, checkpoint);
-    const checkpointSeq =
-      checkpoint === undefined ||
-      checkpoint.schemaVersion !== frameworkReducedStateReducerSchemaVersion
-        ? SequenceNumber.make(0)
-        : checkpoint.throughSeq;
-    const state = yield* store.eventsAfter(checkpointSeq).pipe(
-      Stream.chunks,
-      Stream.runFold(() => checkpointState, foldReducedState),
-    );
-    return { state, checkpointSeq };
-  });
-
-const hydrateAppReducerStates = (
+const hydrateSessionState = (
   store: EDASessionStoreShape,
   reducers: ReadonlyArray<EDAReducer>,
-): Effect.Effect<HydratedAppReducerStates, EDASessionStoreError> =>
+): Effect.Effect<HydratedSessionState, EDASessionStoreError> =>
   Effect.gen(function* () {
-    const entries = yield* Effect.forEach(reducers, (reducer) =>
+    const frameworkCheckpoint = yield* store.loadReducerCheckpoint(
+      frameworkReducedStateReducerName,
+    );
+    let frameworkState =
+      frameworkCheckpoint === undefined ||
+      frameworkCheckpoint.schemaVersion !== frameworkReducedStateReducerSchemaVersion
+        ? initialReducedState
+        : yield* hydrateReducedStateCheckpoint(store, frameworkCheckpoint);
+    const frameworkCheckpointSeq =
+      frameworkCheckpoint === undefined ||
+      frameworkCheckpoint.schemaVersion !== frameworkReducedStateReducerSchemaVersion
+        ? SequenceNumber.make(0)
+        : frameworkCheckpoint.throughSeq;
+
+    const appEntries = yield* Effect.forEach(reducers, (reducer) =>
       Effect.gen(function* () {
         const checkpoint = yield* store.loadReducerCheckpoint(reducer.name);
-        const schemaVersion = reducerSchemaVersion(reducer);
-        const checkpointState =
-          checkpoint === undefined || checkpoint.schemaVersion !== schemaVersion
-            ? reducer.initial
-            : decodeReducerState(reducer, checkpoint.payload);
-        const checkpointSeq =
-          checkpoint === undefined || checkpoint.schemaVersion !== schemaVersion
-            ? SequenceNumber.make(0)
-            : checkpoint.throughSeq;
-        const state = yield* store.eventsAfter(checkpointSeq).pipe(
-          Stream.chunks,
-          Stream.runFold(
-            () => checkpointState,
-            (current, page) => page.reduce(reducer.reduce, current),
-          ),
-        );
-        return [reducer.name, state, checkpointSeq] as const;
+        if (checkpoint?.schemaVersion === reducerSchemaVersion(reducer)) {
+          return {
+            reducer,
+            state: decodeReducerState(reducer, checkpoint.payload),
+            throughSeq: checkpoint.throughSeq,
+          };
+        }
+        return { reducer, state: reducer.initial, throughSeq: SequenceNumber.make(0) };
       }),
     );
-    const checkpointSeq = entries.reduce<SequenceNumber | undefined>(
-      (min, [, , seq]) => (min === undefined || seq < min ? seq : min),
-      undefined,
+    const appCheckpointSeq =
+      appEntries.length === 0
+        ? undefined
+        : appEntries.reduce(
+            (min, entry) => (entry.throughSeq < min ? entry.throughSeq : min),
+            appEntries[0]!.throughSeq,
+          );
+
+    // Reconstruct budgets strictly for runs still open at the framework checkpoint over the
+    // bounded range [oldestOpenRun.startedSeq, frameworkCheckpointSeq] (works whether rebased or not).
+    let budgets = emptyRunBudgets;
+    if (frameworkCheckpointSeq > 0) {
+      const openRuns = oldestOpenRunReplayAfterSeq(frameworkState);
+      if (openRuns !== undefined && openRuns.afterSeq < frameworkCheckpointSeq) {
+        yield* store.eventsAfter(openRuns.afterSeq).pipe(
+          Stream.takeWhile((entry) => entry.position.seq <= frameworkCheckpointSeq),
+          Stream.runForEachArray((page) =>
+            Effect.sync(() => {
+              budgets = foldRunBudgets(budgets, page, openRuns.openRunIds);
+            }),
+          ),
+        );
+      }
+    }
+
+    // Single shared streaming pass for BOTH framework state + budgets AND all app reducers,
+    // starting from the earliest uncheckpointed cursor so each SQLite page decodes at most once.
+    const minReplayAfterSeq =
+      appCheckpointSeq === undefined
+        ? frameworkCheckpointSeq
+        : SequenceNumber.make(Math.min(frameworkCheckpointSeq, appCheckpointSeq));
+    yield* store.eventsAfter(minReplayAfterSeq).pipe(
+      Stream.chunks,
+      Stream.runFold(
+        () => undefined,
+        (_, page) => {
+          const firstSeq = page[0]?.position.seq;
+          const lastSeq = page[page.length - 1]?.position.seq;
+          if (firstSeq === undefined || lastSeq === undefined) return undefined;
+          if (lastSeq > frameworkCheckpointSeq) {
+            const fwPage =
+              firstSeq > frameworkCheckpointSeq
+                ? page
+                : page.filter((entry) => entry.position.seq > frameworkCheckpointSeq);
+            if (fwPage.length > 0) {
+              frameworkState = foldFrameworkBatch(frameworkState, fwPage, {
+                skipCommandQueues: true,
+              }).state;
+              budgets = foldRunBudgets(budgets, fwPage);
+            }
+          }
+          for (const entry of appEntries) {
+            if (lastSeq <= entry.throughSeq) continue;
+            if (firstSeq > entry.throughSeq) {
+              for (const event of page) {
+                entry.state = entry.reducer.reduce(entry.state, event);
+              }
+            } else {
+              for (const event of page) {
+                if (event.position.seq > entry.throughSeq) {
+                  entry.state = entry.reducer.reduce(entry.state, event);
+                }
+              }
+            }
+          }
+          return undefined;
+        },
+      ),
     );
+
     return {
-      states: new Map(entries.map(([name, state]) => [name, state])),
-      ...(checkpointSeq === undefined ? {} : { checkpointSeq }),
+      state: frameworkState,
+      budgets,
+      frameworkCheckpointSeq,
+      reducerStates: new Map(appEntries.map(({ reducer, state }) => [reducer.name, state])),
+      ...(appCheckpointSeq === undefined ? {} : { appCheckpointSeq }),
     };
   });
 
@@ -3229,34 +3628,6 @@ const sameMessageIdSet = (
   }
   const rightIds = new Set(right);
   return left.every((messageId) => rightIds.has(messageId));
-};
-
-const remainingToolCallsForRun = (
-  state: ReducedState,
-  runId: RunId,
-  maxToolCallsPerRun: NonNegativeInt,
-): NonNegativeInt => {
-  const used = Array.from(state.toolCalls.values()).filter(
-    (tool) =>
-      tool.decision?._tag === "Created" &&
-      tool.decision.runId === runId &&
-      !tool.decision.providerExecuted,
-  ).length;
-  return NonNegativeInt.make(Math.max(0, maxToolCallsPerRun - used));
-};
-
-const remainingToolRejectionCorrectionsForRun = (
-  state: ReducedState,
-  runId: RunId,
-  limit: NonNegativeInt,
-): NonNegativeInt => {
-  const rejectedTurnIds = new Set<TurnId>();
-  for (const tool of state.toolCalls.values()) {
-    if (tool.decision?._tag === "Rejected" && tool.decision.runId === runId) {
-      rejectedTurnIds.add(tool.decision.turnId);
-    }
-  }
-  return NonNegativeInt.make(Math.max(0, limit - rejectedTurnIds.size));
 };
 
 type CommittedTurnFailed = CommittedDurableEvent & { readonly event: TurnFailedEvent };

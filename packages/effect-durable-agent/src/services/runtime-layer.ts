@@ -1,3 +1,4 @@
+import { Middleware, type EDAMiddlewareOptions } from "./middleware";
 import { ModelResolver } from "./model-resolver";
 import * as Layer from "effect/Layer";
 import * as Tracer from "effect/Tracer";
@@ -39,7 +40,7 @@ import { TurnRunner } from "./turn-runner";
  * Core owns the service graph, while hosts supply only semantic persistence,
  * checkpoint, and lifecycle layers. Platform SDK types never cross this boundary.
  */
-export interface EDARuntimeLayerOptions {
+export interface EDARuntimeLayerOptions extends EDAMiddlewareOptions {
   /** Complete application event union with literal namespaces, decoded once at the store boundary. */
   readonly appEvents?: EDAAppEvents;
   readonly config: EDARuntimeConfig;
@@ -72,6 +73,8 @@ export interface EDARuntimeLayerOptions {
 export const makeEDARuntimeLayer = ({
   appEvents,
   config,
+  policyMiddleware,
+  inferenceMiddleware,
   deciders,
   idGeneratorLayer,
   compactionExecutorLayer,
@@ -101,6 +104,7 @@ export const makeEDARuntimeLayer = ({
           }),
         ).pipe(Layer.provide(sessionStoreLayer));
   const Admission = Layer.mergeAll(
+    Layer.succeed(Middleware, { policyMiddleware, inferenceMiddleware }),
     Layer.succeed(RegisteredAppEvents, appEvents),
     Layer.sync(EDADeciderRegistry, () => makeEDADeciderRegistry(deciders ?? [], appEvents)),
   );

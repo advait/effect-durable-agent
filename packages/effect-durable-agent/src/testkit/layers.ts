@@ -1,3 +1,4 @@
+import { Middleware, type EDAMiddlewareOptions } from "../services/middleware";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -85,6 +86,7 @@ export interface TestLanguageModelOptions {
     readonly index: number;
     readonly prompt: Prompt.RawInput;
     readonly toolNames: ReadonlyArray<string>;
+    readonly toolChoice?: LanguageModel.ToolChoice<string>;
   }) => void;
 }
 
@@ -96,12 +98,16 @@ export const makeLanguageModelLayer = (options: TestModelParts | TestLanguageMod
     LanguageModel.LanguageModel,
     Effect.gen(function* () {
       const nextIndex = yield* Ref.make(0);
-      const streamText = ((input: { readonly prompt: Prompt.RawInput }) =>
+      const streamText = ((input: {
+        readonly prompt: Prompt.RawInput;
+        readonly toolChoice?: LanguageModel.ToolChoice<string>;
+      }) =>
         Stream.unwrap(
           Effect.gen(function* () {
             const index = yield* Ref.getAndUpdate(nextIndex, (current) => current + 1);
             config.onStreamText?.({
               index,
+              ...(input.toolChoice === undefined ? {} : { toolChoice: input.toolChoice }),
               prompt: input.prompt,
               toolNames: Object.keys(inputToolkit(input)?.tools ?? {}),
             });
@@ -160,7 +166,7 @@ const isTestLanguageModelOptions = (
   !Stream.isStream(options);
 
 /** Single-session in-memory layer graph options for EDA service tests. */
-export interface EdaTestLayerOptions {
+export interface EdaTestLayerOptions extends EDAMiddlewareOptions {
   readonly runSchedulerLayer?: Layer.Layer<RunScheduler>;
   readonly runSchedulingWakeupLayer?: Layer.Layer<RunSchedulingWakeup>;
   readonly sessionId: SessionId;
@@ -181,6 +187,7 @@ export interface EdaTestLayerOptions {
     readonly index: number;
     readonly prompt: Prompt.RawInput;
     readonly toolNames: ReadonlyArray<string>;
+    readonly toolChoice?: LanguageModel.ToolChoice<string>;
   }) => void;
   /** Handler-backed Effect Toolkit; overrides `toolSchemas` when present. */
   readonly toolkit?: EDAModelToolkit;
@@ -244,6 +251,7 @@ export const makeEdaTestLayer = (options: EdaTestLayerOptions) => {
           }),
         ).pipe(Layer.provide(BaseStore));
   const Admission = Layer.mergeAll(
+    Layer.succeed(Middleware, options),
     Layer.succeed(RegisteredAppEvents, options.appEvents),
     Layer.sync(EDADeciderRegistry, () =>
       makeEDADeciderRegistry(options.deciders ?? [], options.appEvents),

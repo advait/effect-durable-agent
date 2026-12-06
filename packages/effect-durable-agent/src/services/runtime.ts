@@ -64,6 +64,8 @@ export interface EDARuntimeSubmit {
 
 /** Public facade exposed to hosts and route handlers for one live session runtime. */
 export interface EDARuntimeShape {
+  readonly registry: SessionStateShape["registry"];
+  readonly sessionAtoms: SessionStateShape["sessionAtoms"];
   /** Trusted scheduler callback, deliberately separate from ordinary command admission. */
   /** Durable request reconciliation for trusted external schedulers. */
   readonly runRequestOutcome: EDASessionQueryShape["runRequestOutcome"];
@@ -157,6 +159,8 @@ const makeLiveRuntime = (config: EDARuntimeConfig) =>
     }) as EDARuntimeSubmit;
 
     return {
+      registry: sessionState.registry,
+      sessionAtoms: sessionState.sessionAtoms,
       runRequestOutcome: query.runRequestOutcome,
       grantRun: (command: GrantRunCommand) => sessionState.grantRun(command, runInput),
       retryRunSchedulingDelivery: () => sessionState.retryRunSchedulingDelivery(),

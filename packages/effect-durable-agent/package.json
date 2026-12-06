@@ -1,6 +1,6 @@
 {
   "name": "effect-durable-agent",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "A host-independent, event-sourced durable state-management and execution layer for agentic applications.",
   "keywords": [
     "agents",
@@ -98,6 +98,14 @@
     "./services/reducer-registry": {
       "types": "./dist/services/reducer-registry.d.ts",
       "import": "./dist/services/reducer-registry.js"
+    },
+    "./services/session-atoms": {
+      "types": "./dist/services/session-atoms.d.ts",
+      "import": "./dist/services/session-atoms.js"
+    },
+    "./services/middleware": {
+      "types": "./dist/services/middleware.d.ts",
+      "import": "./dist/services/middleware.js"
     },
     "./services/runtime": {
       "types": "./dist/services/runtime.d.ts",

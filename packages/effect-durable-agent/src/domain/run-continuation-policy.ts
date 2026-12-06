@@ -34,6 +34,7 @@ export const decideRunContinuation = (input: {
   readonly turnId: TurnId;
   readonly state: ReducedState;
   readonly maxToolRejectionCorrections?: number;
+  readonly rejectedTurnCount?: number;
 }): RunContinuationDecision => {
   const currentTurnTools = toolCallsForTurn(input.state, input.runId, input.turnId);
   const created = currentTurnTools.filter((tool) => tool.decision?._tag === "Created");
@@ -54,7 +55,8 @@ export const decideRunContinuation = (input: {
 
   if (rejected.length > 0) {
     const correctionLimit = input.maxToolRejectionCorrections ?? 1;
-    const rejectedTurnCount = countRejectedTurns(input.state, input.runId);
+    const rejectedTurnCount =
+      input.rejectedTurnCount ?? countRejectedTurns(input.state, input.runId);
     if (rejectedTurnCount > correctionLimit) {
       return {
         _tag: "FailRun",

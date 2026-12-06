@@ -637,6 +637,42 @@ describe("SessionState", () => {
     expect(checkpoint.throughSeq).toBe(SequenceNumber.make(1));
   });
 
+  it("hydrates app reducers in one paged pass from their individual checkpoint cursors", async () => {
+    const reads: number[] = [];
+    const second = { ...counterReducer, name: "test.counter.second" };
+    const layer = makeEdaTestLayer({
+      sessionId: SessionId.make(SESSION_ID),
+      seedEvents: [EVENT_ID, EPHEMERAL_EVENT_ID, TURN_COMPLETED_EVENT_ID].map((id) =>
+        counterFact(id),
+      ),
+      appEvents: CounterEvent,
+      reducers: [counterReducer, second],
+      wrapStore: (store) => ({
+        ...store,
+        loadReducerCheckpoint: (name) =>
+          name === frameworkReducedStateReducerName
+            ? store.loadReducerCheckpoint(name)
+            : Effect.succeed({
+                name,
+                schemaVersion: 1,
+                throughSeq: SequenceNumber.make(name === second.name ? 2 : 1),
+                payload: name === second.name ? 20 : 10,
+                updatedAtMs: 1,
+              }),
+        eventsAfter: (seq) => {
+          reads.push(seq);
+          return store.eventsAfter(seq).pipe(Stream.rechunk(1));
+        },
+      }),
+    });
+    const snapshot = await Effect.runPromise(
+      SessionState.use((state) => state.snapshotData()).pipe(Effect.provide(layer)),
+    );
+    expect(reads).toEqual([0]);
+    expect(snapshot.reducerStates.get(counterReducer.name)).toBe(12);
+    expect(snapshot.reducerStates.get(second.name)).toBe(21);
+  });
+
   it("ignores stale framework checkpoint versions and replays from the event log", async () => {
     const replayCursors: Array<SequenceNumber> = [];
     const LayerWithStaleCheckpoint = makeEdaTestLayer({

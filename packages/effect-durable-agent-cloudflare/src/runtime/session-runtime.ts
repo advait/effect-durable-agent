@@ -1,5 +1,12 @@
+import * as Cause from "effect/Cause";
+import * as Exit from "effect/Exit";
+import { classifyRecoverableWork } from "effect-durable-agent/domain/reduced-state";
+import type { EDAMiddlewareOptions } from "effect-durable-agent";
 import type { IdGenerator } from "effect-durable-agent/services/id-generator";
-import type { EDAAppEvents } from "effect-durable-agent/services/session-store";
+import {
+  hasEDASessionStoreError,
+  type EDAAppEvents,
+} from "effect-durable-agent/services/session-store";
 import type { RunScheduler } from "effect-durable-agent/services/run-scheduler";
 import type { ModelResolver } from "effect-durable-agent/services/model-resolver";
 import * as Effect from "effect/Effect";
@@ -46,8 +53,40 @@ export type EDAToolRegistryFactory = (input: {
 }) => EDAToolRegistryShape;
 export type EDATracerFactory = (input: { readonly sessionId: SessionId }) => Tracer.Tracer;
 
+/** Structured event emitted whenever the warm-runtime Watchdog recycles a runtime. */
+export interface EDAWatchdogRecycleEvent {
+  readonly sessionId: SessionId;
+  readonly reason: "no-progress" | "fatal-error" | "host-invalidated";
+  readonly version: number;
+  readonly lastSeq: number;
+  readonly consecutiveNoProgress: number;
+  readonly detail: string;
+}
+
+/** Configuration for the warm-runtime Watchdog on `EDASessionRuntime`. */
+export interface EDASessionWatchdogOptions {
+  /** Consecutive alarms with open work and zero durable progress before recycle. Default `3`. */
+  readonly maxConsecutiveNoProgress?: number;
+  /** Minimum milliseconds between recycles to prevent thrashing. Default `60_000`. */
+  readonly minRecycleIntervalMs?: number;
+  /** Clock for cooldown calculations; defaults to `Date.now`. */
+  readonly now?: () => number;
+  /** Observer invoked whenever the Watchdog recycles a warm runtime. */
+  readonly onRecycle?: (event: EDAWatchdogRecycleEvent) => void;
+}
+
+/** Observable Watchdog bookkeeping snapshot for diagnostics and tests. */
+export interface EDAWatchdogStatus {
+  readonly version: number;
+  readonly lastSeq: number;
+  readonly consecutiveNoProgress: number;
+  readonly lastRecycleAtMs: number | undefined;
+}
+
 /** Configuration owned by the lazy per-isolate Effect runtime. */
-export interface EDASessionRuntimeOptions {
+export interface EDASessionRuntimeOptions extends EDAMiddlewareOptions {
+  /** Rebuild a warm session after repeated alarms without durable progress. */
+  readonly watchdog?: EDASessionWatchdogOptions;
   /**
    * The runtime's own view of the object's alarm. Hosts that share the alarm with other owners
    * (the session Durable Object shares it with the transcript builder) pass that owner's view, so
@@ -95,6 +134,33 @@ interface RuntimeState {
 /** Owns the disposable ManagedRuntime and nothing about WebSocket transport. */
 export class EDASessionRuntime {
   readonly keepAlive: DurableObjectKeepAlive;
+  private generation = 0;
+  private lastSeq = 0;
+  private consecutiveNoProgress = 0;
+  private lastRecycleAt = Number.NEGATIVE_INFINITY;
+  private disposing: Promise<void> | undefined;
+  get version(): number {
+    return this.generation;
+  }
+
+  /** Observable Watchdog health and recycle status. */
+  get watchdog(): EDAWatchdogStatus {
+    return {
+      version: this.generation,
+      lastSeq: this.lastSeq,
+      consecutiveNoProgress: this.consecutiveNoProgress,
+      lastRecycleAtMs: Number.isFinite(this.lastRecycleAt) ? this.lastRecycleAt : undefined,
+    };
+  }
+
+  /** Explicitly invalidate the current warm runtime; the next call rebuilds from SQLite. */
+  async invalidateRuntime(reason = "invalidated by host"): Promise<void> {
+    const current = this.state;
+    if (current !== undefined) {
+      await this.invalidate(current, reason, "host-invalidated");
+    }
+  }
+
   private state: RuntimeState | undefined;
   private building: Promise<RuntimeState> | undefined;
 
@@ -128,17 +194,54 @@ export class EDASessionRuntime {
     operation: (runtime: EDARuntimeShape) => Effect.Effect<A, unknown>,
   ): Promise<A> {
     const state = await this.get(sessionId);
-    return await state.runtime.runPromise(
+    const result = await state.runtime.runPromiseExit(
       Effect.gen(function* () {
         return yield* operation(yield* EDARuntime);
       }),
     );
+    if (Exit.isSuccess(result)) return result.value;
+    if (Cause.hasDies(result.cause) || hasEDASessionStoreError(result.cause))
+      await this.invalidate(state, Cause.pretty(result.cause));
+    return Effect.runPromise(Effect.failCause(result.cause));
   }
 
   async alarm(sessionId?: SessionId): Promise<void> {
-    const resolved = sessionId ?? this.state?.sessionId;
+    const warm = this.state;
+    const resolved = sessionId ?? warm?.sessionId;
     if (resolved !== undefined) {
-      await this.run(resolved, (runtime) => runtime.retryRunSchedulingDelivery());
+      const state = await this.get(resolved);
+      try {
+        const { state: snapshot } = await this.run(resolved, (runtime) => runtime.snapshot());
+        if (this.state !== state) return;
+        const active =
+          this.keepAlive.hasPendingWork ||
+          snapshot.commandQueues.pendingCommands.length > 0 ||
+          (snapshot.runSchedulingRequest !== undefined &&
+            snapshot.runSchedulingRequest.deliveredSeq === undefined) ||
+          Object.values(classifyRecoverableWork(snapshot)).some((records) => records.length > 0);
+        this.consecutiveNoProgress =
+          active && state === warm && snapshot.lastSeq === this.lastSeq
+            ? this.consecutiveNoProgress + 1
+            : 0;
+        this.lastSeq = snapshot.lastSeq;
+        const now = (this.options.watchdog?.now ?? Date.now)();
+        if (
+          active &&
+          this.consecutiveNoProgress >=
+            Math.max(1, this.options.watchdog?.maxConsecutiveNoProgress ?? 3) &&
+          now - this.lastRecycleAt >= (this.options.watchdog?.minRecycleIntervalMs ?? 60_000)
+        ) {
+          // Rearm before releasing this generation's last lease so SQLite recovery gets a wake.
+          await this.keepAlive.runWhileActive(() =>
+            this.invalidate(state, "No durable progress across alarms", "no-progress"),
+          );
+          return;
+        }
+        await this.run(resolved, (runtime) => runtime.retryRunSchedulingDelivery());
+      } catch (error) {
+        await this.invalidate(state, String(error), "fatal-error");
+        throw error;
+      }
     }
     await this.keepAlive.alarm();
   }
@@ -146,15 +249,51 @@ export class EDASessionRuntime {
   async destroy(): Promise<void> {
     await this.keepAlive.shutdown();
     await this.dispose();
-    this.state = undefined;
-    this.building = undefined;
   }
 
   async dispose(): Promise<void> {
-    await this.state?.runtime.dispose();
+    if (this.disposing !== undefined) return this.disposing;
+    const building = this.building;
+    const current = this.state;
+    this.state = undefined;
+    this.building = undefined;
+    const disposal = (async () => {
+      const state = current ?? (await building?.catch(() => undefined));
+      if (state !== undefined) await state.runtime.dispose();
+    })();
+    this.disposing = disposal;
+    try {
+      await disposal;
+    } finally {
+      if (this.disposing === disposal) this.disposing = undefined;
+    }
+  }
+
+  private async invalidate(
+    state: RuntimeState,
+    detail: string,
+    reason: EDAWatchdogRecycleEvent["reason"] = "fatal-error",
+  ): Promise<void> {
+    if (state !== this.state) return;
+    const event: EDAWatchdogRecycleEvent = {
+      sessionId: state.sessionId,
+      reason,
+      version: this.generation,
+      lastSeq: this.lastSeq,
+      consecutiveNoProgress: this.consecutiveNoProgress,
+      detail,
+    };
+    this.lastRecycleAt = (this.options.watchdog?.now ?? Date.now)();
+    this.consecutiveNoProgress = 0;
+    this.generation++;
+    this.options.watchdog?.onRecycle?.(event);
+    const disposal = this.dispose();
+    await Effect.runPromise(Effect.logWarning("EDA watchdog recycled session runtime", event));
+    await disposal;
   }
 
   private async get(sessionId: SessionId): Promise<RuntimeState> {
+    if (this.disposing) await this.disposing;
     if (this.state !== undefined) {
       if (this.state.sessionId !== sessionId) {
         throw new Error(
@@ -168,9 +307,14 @@ export class EDASessionRuntime {
     const building = this.building ?? this.build(sessionId);
     this.building = building;
     try {
-      return await building;
+      const state = await building;
+      if (this.building !== building) throw new Error("Session runtime disposed during startup");
+      if (state.sessionId !== sessionId)
+        throw new Error(`Session runtime belongs to ${state.sessionId}; received ${sessionId}`);
+      this.state = state;
+      return state;
     } catch (error) {
-      if (this.building === building) this.building = undefined;
+      if (this.building === building && this.state === undefined) this.building = undefined;
       throw error;
     }
   }
@@ -180,6 +324,8 @@ export class EDASessionRuntime {
       makeEDADurableObjectRuntimeLayer({
         appEvents: this.options.appEvents,
         config: this.options.config,
+        policyMiddleware: this.options.policyMiddleware,
+        inferenceMiddleware: this.options.inferenceMiddleware,
         deciders: this.options.deciders,
         idGeneratorLayer: this.options.idGeneratorLayer,
         compactionExecutorLayer: this.options.compactionExecutorLayer,
@@ -201,8 +347,10 @@ export class EDASessionRuntime {
     );
     const state = { runtime, sessionId } satisfies RuntimeState;
     try {
-      await runtime.context();
-      this.state = state;
+      const snapshot = await runtime.runPromise(Effect.flatMap(EDARuntime, (r) => r.snapshot()));
+      this.lastSeq = snapshot.state.lastSeq;
+      this.consecutiveNoProgress = 0;
+      this.generation++;
       return state;
     } catch (error) {
       await runtime.dispose().catch(() => undefined);

@@ -95,78 +95,97 @@ export const emptyCommandQueues: CommandQueues = {
  * Never mutate a queue directly; fold durable events and derive again.
  */
 export const deriveCommandQueues = (state: CommandQueueSource): CommandQueues => {
-  const pendingCommands = Array.from(state.commands.values())
-    .filter(isPendingCommandRecord)
-    .map((record) => ({
-      commandId: record.commandId,
-      command: record.command,
-      admittedSeq: record.admittedSeq,
-      ...(record.admissionTrace === undefined ? {} : { admissionTrace: record.admissionTrace }),
-    }))
-    .sort((a, b) => a.admittedSeq - b.admittedSeq);
-
-  const pendingMessages = derivePendingUserMessages(state.messages);
-  const pendingMessageByCommandId = new Map(
-    pendingMessages.map((message) => [message.commandId, message] as const),
-  );
+  const pendingCommands: PendingCommand[] = [];
+  let active: ActiveCommandEvidence | undefined;
+  for (const record of state.commands.values()) {
+    if (isPendingCommandRecord(record)) {
+      pendingCommands.push({
+        commandId: record.commandId,
+        command: record.command,
+        admittedSeq: record.admittedSeq,
+        ...(record.admissionTrace === undefined ? {} : { admissionTrace: record.admissionTrace }),
+      });
+    } else if (!active && record.startedSeq !== undefined && record.terminal === undefined) {
+      active = { commandId: record.commandId };
+      for (const run of state.runs.values()) {
+        if (run.terminal === undefined && run.commandIds.includes(record.commandId)) {
+          active = { ...active, runId: run.runId };
+          break;
+        }
+      }
+    }
+  }
+  pendingCommands.sort((a, b) => a.admittedSeq - b.admittedSeq);
+  const pendingQueue: PendingUserMessage[] = [];
+  const pausedQueue: PendingUserMessage[] = [];
+  const pendingSteers: PendingUserMessage[] = [];
+  const steeringByRun = new Map<RunId, PendingSteeringMessage[]>();
+  const pendingMessageByCommandId = new Map<PendingCommand["commandId"], PendingUserMessage>();
+  for (const message of state.messages.values()) {
+    if (
+      (message._tag !== "User" && message._tag !== "Steering") ||
+      message.consumedSeq !== undefined ||
+      message.cancelledSeq !== undefined
+    )
+      continue;
+    const pending: PendingUserMessage = {
+      messageId: message.messageId,
+      commandId: message.commandId,
+      content: message.content,
+      submittedSeq: message.seq,
+      effectiveSeq: message.promotedSeq ?? message.seq,
+      disposition:
+        message.pausedByCommandId !== undefined
+          ? "queue"
+          : message._tag === "Steering"
+            ? "steer"
+            : (message.disposition ?? "queue"),
+      ...(message._tag === "Steering" ? { targetRunId: message.runId } : {}),
+      ...(message.pausedByCommandId === undefined
+        ? {}
+        : { pausedByCommandId: message.pausedByCommandId }),
+    };
+    const prior = pendingMessageByCommandId.get(pending.commandId);
+    if (prior === undefined || pending.effectiveSeq >= prior.effectiveSeq)
+      pendingMessageByCommandId.set(pending.commandId, pending);
+    if (pending.disposition === "steer") pendingSteers.push(pending);
+    else if (pending.pausedByCommandId !== undefined) pausedQueue.push(pending);
+    else pendingQueue.push(pending);
+    if (message._tag === "Steering") {
+      const item = {
+        messageId: message.messageId,
+        commandId: message.commandId,
+        runId: message.runId,
+        content: message.content,
+        queuedSeq: message.seq,
+        ...(message.consumedTurnId === undefined ? {} : { consumedTurnId: message.consumedTurnId }),
+      };
+      const group = steeringByRun.get(message.runId);
+      if (group) group.push(item);
+      else steeringByRun.set(message.runId, [item]);
+    }
+  }
+  const byEffectiveSeq = (left: PendingUserMessage, right: PendingUserMessage) =>
+    left.effectiveSeq - right.effectiveSeq;
+  for (const group of steeringByRun.values()) group.sort((a, b) => a.queuedSeq - b.queuedSeq);
   return {
-    active: deriveActiveCommand(state),
+    active,
     pendingCommands,
-    queuedCommands: pendingCommands.filter((command) => {
-      if (command.command._tag !== "SubmitMessage") return false;
-      const message = pendingMessageByCommandId.get(command.commandId);
-      return (
-        message?.disposition === "queue" ||
-        (message === undefined && command.command.disposition === "queue")
-      );
-    }),
+    queuedCommands: pendingCommands.filter(
+      (command) =>
+        command.command._tag === "SubmitMessage" &&
+        (pendingMessageByCommandId.get(command.commandId)?.disposition ??
+          command.command.disposition) === "queue",
+    ),
     activeControlCommands: pendingCommands.filter((command) =>
       isActiveControlCommand(command, pendingMessageByCommandId),
     ),
-    steeringByRun: derivePendingSteeringByRun(state.messages),
-    pendingQueue: pendingMessages.filter(
-      (message) => message.disposition === "queue" && message.pausedByCommandId === undefined,
-    ),
-    pendingSteers: pendingMessages.filter((message) => message.disposition === "steer"),
-    pausedQueue: pendingMessages.filter(
-      (message) => message.disposition === "queue" && message.pausedByCommandId !== undefined,
-    ),
+    steeringByRun,
+    pendingQueue: pendingQueue.sort(byEffectiveSeq),
+    pendingSteers: pendingSteers.sort(byEffectiveSeq),
+    pausedQueue: pausedQueue.sort(byEffectiveSeq),
   };
 };
-
-const derivePendingUserMessages = (
-  messages: ReadonlyMap<MessageId, MessageRecord>,
-): ReadonlyArray<PendingUserMessage> =>
-  Array.from(messages.values())
-    .flatMap((message): ReadonlyArray<PendingUserMessage> => {
-      if (
-        (message._tag !== "User" && message._tag !== "Steering") ||
-        message.consumedSeq !== undefined ||
-        message.cancelledSeq !== undefined
-      ) {
-        return [];
-      }
-      return [
-        {
-          messageId: message.messageId,
-          commandId: message.commandId,
-          content: message.content,
-          submittedSeq: message.seq,
-          effectiveSeq: message.promotedSeq ?? message.seq,
-          disposition:
-            message.pausedByCommandId !== undefined
-              ? "queue"
-              : message._tag === "Steering"
-                ? "steer"
-                : (message.disposition ?? "queue"),
-          ...(message._tag === "Steering" ? { targetRunId: message.runId } : {}),
-          ...(message.pausedByCommandId === undefined
-            ? {}
-            : { pausedByCommandId: message.pausedByCommandId }),
-        },
-      ];
-    })
-    .sort((left, right) => left.effectiveSeq - right.effectiveSeq);
 
 const isPendingCommandRecord = (
   record: CommandRecord,
@@ -198,51 +217,4 @@ const isActiveControlCommand = (
           command.command.disposition === "steer")
       );
   }
-};
-
-const deriveActiveCommand = (state: CommandQueueSource): ActiveCommandEvidence | undefined => {
-  for (const command of state.commands.values()) {
-    if (command.startedSeq !== undefined && command.terminal === undefined) {
-      const activeRun = Array.from(state.runs.values()).find(
-        (run) => run.commandIds.includes(command.commandId) && run.terminal === undefined,
-      );
-      return activeRun === undefined
-        ? { commandId: command.commandId }
-        : { commandId: command.commandId, runId: activeRun.runId };
-    }
-  }
-  return undefined;
-};
-
-const derivePendingSteeringByRun = (
-  messages: ReadonlyMap<MessageId, MessageRecord>,
-): ReadonlyMap<RunId, ReadonlyArray<PendingSteeringMessage>> => {
-  const grouped = new Map<RunId, Array<PendingSteeringMessage>>();
-  for (const message of messages.values()) {
-    if (
-      message._tag !== "Steering" ||
-      message.consumedSeq !== undefined ||
-      message.cancelledSeq !== undefined
-    ) {
-      continue;
-    }
-    const existing = grouped.get(message.runId) ?? [];
-    existing.push({
-      messageId: message.messageId,
-      commandId: message.commandId,
-      runId: message.runId,
-      content: message.content,
-      queuedSeq: message.seq,
-      ...(message.consumedSeq === undefined ? {} : { consumedSeq: message.consumedSeq }),
-      ...(message.consumedTurnId === undefined ? {} : { consumedTurnId: message.consumedTurnId }),
-    });
-    grouped.set(message.runId, existing);
-  }
-  for (const [runId, entries] of grouped) {
-    grouped.set(
-      runId,
-      entries.sort((a, b) => a.queuedSeq - b.queuedSeq),
-    );
-  }
-  return grouped;
 };

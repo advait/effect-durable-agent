@@ -18,6 +18,7 @@ import type { SessionDecideError, SessionStateSnapshotData } from "./session-sta
  * read-only snapshot, and `decide`, which reads and appends under the session's own gates.
  */
 export interface SessionEventSink {
+  readonly registry?: import("./session-atoms").EDASessionRegistry;
   /** Commit one durable event through the authoritative session write path. */
   readonly appendDurable: (
     event: DurableEventEnvelope,

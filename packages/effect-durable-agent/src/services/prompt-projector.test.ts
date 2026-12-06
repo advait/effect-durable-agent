@@ -8,6 +8,8 @@ import {
   buildEDAPrompt,
   EDAPromptProjector,
   isEDACacheBreakpoint,
+  getNativeCompaction,
+  EDA_PROMPT_OPTIONS_KEY,
   type EDAPromptProjectorShape,
 } from "./prompt-projector";
 
@@ -84,7 +86,16 @@ describe("EDAPromptProjector", () => {
     const projector: EDAPromptProjectorShape = {
       projectContext: () =>
         Effect.succeed({
-          instructions: [Prompt.systemMessage({ content: "projected instructions" })],
+          instructions: [
+            Prompt.systemMessage({
+              content: "projected instructions",
+              options: {
+                [EDA_PROMPT_OPTIONS_KEY]: {
+                  nativeCompaction: { provider: "test", modelId: "test-model", items: ["native"] },
+                },
+              },
+            }),
+          ],
           messages: [
             Prompt.userMessage({ content: [Prompt.textPart({ text: "projected data" })] }),
           ],
@@ -109,6 +120,13 @@ describe("EDAPromptProjector", () => {
       { role: "user", content: [{ text: "durable user" }] },
       { role: "user", content: [{ text: "projected data" }] },
     ]);
+    const marked = prompt.content[1];
+    if (!marked) throw new Error("missing projected instructions");
+    expect(getNativeCompaction(marked)).toEqual({
+      provider: "test",
+      modelId: "test-model",
+      items: ["native"],
+    });
     // Cache hints end the instruction prefix and durable history, never the per-request data.
     expect(Prompt.make(prompt).content.map(isEDACacheBreakpoint)).toEqual([
       false,

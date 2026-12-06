@@ -6,7 +6,9 @@ import {
   durableTranscriptPrompt,
   contextProjectionPromptWithUserContents,
 } from "./message-transcript";
-import type { MessageRecord } from "./reduced-state";
+import { sequentialUuidV7 } from "../services/id-generator";
+import { ProviderPartId } from "../types/events";
+import type { MessageRecord, ToolCallRecord } from "./reduced-state";
 import {
   InferenceId,
   CommandId,
@@ -250,6 +252,70 @@ describe("message-transcript", () => {
       { role: "system", content: "You are concise." },
       { role: "user", content: [{ type: "text", text: "hello" }] },
     ]);
+  });
+
+  it("keeps all 1001 tool results before the next message", () => {
+    const calls = Array.from({ length: 1001 }, (_, i) =>
+      Prompt.toolCallPart({ id: String(i), name: "lookup", params: {}, providerExecuted: false }),
+    );
+    const assistant: MessageRecord = {
+      _tag: "Assistant",
+      messageId: ASSISTANT_MESSAGE_ID,
+      runId: RUN_ID,
+      turnId: TURN_ID,
+      inferenceId: INFERENCE_ID,
+      content: {},
+      promptParts: calls,
+      seq: seq(1),
+    };
+    const user: MessageRecord = {
+      _tag: "User",
+      messageId: USER_MESSAGE_ID,
+      commandId: COMMAND_ID,
+      content: [Prompt.textPart({ text: "next" })],
+      seq: seq(2),
+    };
+    const tools = new Map<ToolCallId, ToolCallRecord>();
+    for (const [i, call] of calls.entries()) {
+      const toolCallId = ToolCallId.make(sequentialUuidV7(i + 1));
+      tools.set(toolCallId, {
+        toolCallId,
+        decision: {
+          _tag: "Created",
+          seq: seq(1),
+          runId: RUN_ID,
+          turnId: TURN_ID,
+          inferenceId: INFERENCE_ID,
+          providerPartId: ProviderPartId.make(call.id),
+          toolName: call.name,
+          params: {},
+          providerExecuted: false,
+        },
+        terminal: {
+          _tag: "Completed",
+          seq: seq(2),
+          result: "ok",
+          promptPart: Prompt.toolResultPart({
+            id: call.id,
+            name: call.name,
+            result: "ok",
+            isFailure: false,
+            providerExecuted: false,
+          }),
+        },
+      });
+    }
+    const prompt = durableTranscriptPrompt({
+      messages: new Map<MessageId, MessageRecord>([
+        [ASSISTANT_MESSAGE_ID, assistant],
+        [USER_MESSAGE_ID, user],
+      ]),
+      toolCalls: tools,
+    });
+    expect(prompt.content.at(-1)?.role).toBe("user");
+    expect(
+      prompt.content.flatMap((m) => (m.role === "tool" ? m.content.map((p) => p.id) : [])),
+    ).toEqual(calls.map((c) => c.id));
   });
 
   it("replays exact assistant and tool prompt parts from existing durable records", () => {

@@ -26,7 +26,7 @@ import { EDARuntime, type EDARuntimeShape } from "./runtime";
 import { sequentialUuidV7 } from "./id-generator";
 import { EDAKeepAlive } from "./keep-alive";
 import { EDAReducer, getEDAReducerState } from "./reducer-registry";
-import type { EDASink } from "./sink-registry";
+import { EDASink } from "./sink-registry";
 import { EDASinkName, SinkCheckpointStore } from "./sink-checkpoint-store";
 import { makeEdaTestLayer } from "../testkit/layers";
 import { makeEdaExportingTracer, type EDAExportedSpan } from "./tracing";
@@ -435,54 +435,77 @@ describe("EDASinkRegistry", () => {
     expect(processed).toEqual([["ExternalMarker"]]);
   });
 
-  it("logs and skips an unexpected durable sink defect without retrying", async () => {
-    let calls = 0;
-    const sink: EDASink = {
-      name: "test.defective-marker-sink",
-      durable: {
-        interests: eventInterest("ExternalMarker"),
-        process: () =>
-          Effect.sync(() => {
-            calls += 1;
-          }).pipe(Effect.andThen(Effect.die(new Error("unexpected sink defect")))),
-      },
-    };
-
-    const program = Effect.scoped(
-      Effect.gen(function* () {
-        const runtime = yield* EDARuntime;
-        const checkpointStore = yield* SinkCheckpointStore;
-        const committed = yield* runtime.submit([
-          appEvent({ id: 9_005, type: "ExternalMarker", payload: { marker: "defect" } }),
-        ]);
-        const markerSeq = committed[0]!.position.seq;
-        yield* waitUntil("cursor after defective sink", () =>
-          checkpointStore
-            .load(EDASinkName.make(sink.name))
-            .pipe(Effect.map((checkpoint) => checkpoint.afterSeq >= markerSeq)),
-        );
-        const cursor = (yield* checkpointStore.load(EDASinkName.make(sink.name))).afterSeq;
-        return { cursor, markerSeq };
-      }),
-    ).pipe(
-      Effect.provide(
-        EDARuntime.Live({ modelSelection }).pipe(
-          Layer.provideMerge(
-            makeEdaTestLayer({
-              sessionId: SESSION_ID,
-              clock: "live",
-              sinks: [sink],
+  it.each(["defect", "halt"] as const)(
+    "holds the cursor and discards staged events on %s",
+    async (mode) => {
+      let calls = 0;
+      let leases = 0;
+      let releases = 0;
+      const sink: EDASink = {
+        name: "test.defective-marker-sink",
+        durable: {
+          interests: eventInterest("ExternalMarker"),
+          process: (_batch, ctx) =>
+            Effect.gen(function* () {
+              yield* ctx.stageDurable(appEvent({ id: 9_008, type: "Discarded", payload: {} }));
+              calls += 1;
+              if (mode === "defect") return yield* Effect.die(new Error("unexpected sink defect"));
+              return EDASink.halt("operator requested");
             }),
+        },
+      };
+
+      const program = Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* EDARuntime;
+          const checkpointStore = yield* SinkCheckpointStore;
+          const committed = yield* runtime.submit([
+            appEvent({ id: 9_005, type: "ExternalMarker", payload: { marker: "defect" } }),
+          ]);
+          const markerSeq = committed[0]!.position.seq;
+          yield* waitUntil("sink lease release", () =>
+            Effect.succeed(calls === 1 && releases === 1 && leases === 0),
+          );
+          expect((yield* replayAll(runtime)).some((e) => e.event.type === "Discarded")).toBe(false);
+          const cursor = (yield* checkpointStore.load(EDASinkName.make(sink.name))).afterSeq;
+          return { cursor, markerSeq };
+        }),
+      ).pipe(
+        Effect.provide(
+          EDARuntime.Live({ modelSelection }).pipe(
+            Layer.provideMerge(
+              makeEdaTestLayer({
+                sessionId: SESSION_ID,
+                clock: "live",
+                sinks: [sink],
+                keepAliveLayer: Layer.succeed(EDAKeepAlive, {
+                  withActiveWork: (label, effect) =>
+                    label === "sink:" + sink.name
+                      ? Effect.sync(() => {
+                          leases++;
+                        }).pipe(
+                          Effect.andThen(effect),
+                          Effect.ensuring(
+                            Effect.sync(() => {
+                              leases--;
+                              releases++;
+                            }),
+                          ),
+                        )
+                      : effect,
+                }),
+              }),
+            ),
           ),
         ),
-      ),
-    );
+      );
 
-    const result = await Effect.runPromise(program);
+      const result = await Effect.runPromise(program);
 
-    expect(calls).toBe(1);
-    expect(result.cursor).toBe(result.markerSeq);
-  });
+      expect(calls).toBe(1);
+      expect(result.cursor).toBeLessThan(result.markerSeq);
+    },
+  );
 
   it("persists typed sink state independently from cursor advancement", async () => {
     const CounterCheckpoint = Schema.Struct({ count: Schema.Number });

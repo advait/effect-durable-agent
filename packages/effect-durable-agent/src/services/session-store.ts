@@ -30,6 +30,7 @@ import {
   EventNamespace,
   EventType,
   commandAdmittedEventType,
+  effectDurableAgentNamespace,
   contextRebasedEventType,
   summaryCreatedEventType,
 } from "../types/events";
@@ -152,8 +153,16 @@ export interface FindEventByDedupeKeyInput {
   readonly dedupeKey: EventDedupeKey;
 }
 
+export interface SinkCursorCommit {
+  readonly sinkName: import("./sink-checkpoint-store").EDASinkName;
+  readonly afterSeq: SequenceNumber;
+  readonly payload: unknown;
+}
+
 /** Semantic durable store contract for one EDA session. */
 export interface EDASessionStoreShape {
+  /** Identity shared with the checkpoint adapter when append can commit its cursor atomically. */
+  readonly sinkCheckpointDomain?: object;
   /**
    * Append durable logical events atomically, preserving input order.
    *
@@ -170,10 +179,16 @@ export interface EDASessionStoreShape {
    */
   readonly append: (
     batch: DurableAppendBatch,
+    checkpoint?: SinkCursorCommit,
   ) => Effect.Effect<ReadonlyArray<CommittedDurableEvent>, EDASessionStoreError>;
   /** Replay committed durable events with `seq > afterSeq`. */
   readonly eventsAfter: (
     afterSeq: SequenceNumber,
+  ) => Stream.Stream<CommittedDurableEvent, EDASessionStoreError>;
+  /** Replay only the framework facts needed to recover data absent from a legacy checkpoint. */
+  readonly frameworkEventsThrough?: (
+    throughSeq: SequenceNumber,
+    types: ReadonlyArray<string>,
   ) => Stream.Stream<CommittedDurableEvent, EDASessionStoreError>;
   /** Load committed durable events by exact sequence number for checkpoint pointer hydration. */
   readonly loadCommittedEventsBySeq: (
@@ -422,6 +437,19 @@ const makeInMemoryStore = (
           Effect.map(({ committed }) => committed.filter((entry) => entry.position.seq > afterSeq)),
         ),
       ),
+    frameworkEventsThrough: (throughSeq, types) =>
+      Stream.fromIterableEffect(
+        Ref.get(data).pipe(
+          Effect.map(({ committed }) =>
+            committed.filter(
+              (e) =>
+                e.position.seq <= throughSeq &&
+                e.event.namespace === effectDurableAgentNamespace &&
+                types.includes(e.event.type),
+            ),
+          ),
+        ),
+      ),
     loadCommittedEventsBySeq: (seqs) =>
       Ref.get(data).pipe(
         Effect.map(({ committed }) => {
@@ -550,7 +578,7 @@ export const registerAppEvents = (
     Effect.forEach(entries, decodeEntryEffect);
   return {
     ...store,
-    append: (batch) =>
+    append: (batch, checkpoint) =>
       Effect.gen(function* () {
         // Idempotent append can return different retained bytes for the same event id.
         // Reuse a prepared decode only when the complete persisted envelope matches.
@@ -571,7 +599,7 @@ export const registerAppEvents = (
               message: `Registered app event decode failed: ${String(cause)}`,
             }),
         });
-        const committed = yield* store.append(batch);
+        const committed = yield* store.append(batch, checkpoint);
         return yield* Effect.forEach(committed, (entry) =>
           Effect.try({
             try: () => decodeEntry(entry, prepared),

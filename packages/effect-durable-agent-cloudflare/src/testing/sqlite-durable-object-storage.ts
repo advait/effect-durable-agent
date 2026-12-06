@@ -98,6 +98,7 @@ const asRows = <Row>(rows: ReadonlyArray<unknown>): Array<Row> => {
 };
 
 const sqlInput = (value: unknown): SQLInputValue => {
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (
     value === null ||
     typeof value === "number" ||

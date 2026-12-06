@@ -48,8 +48,8 @@ import {
 } from "./session-store";
 import { EDASinkName, SinkCheckpointStore } from "./sink-checkpoint-store";
 import {
+  EDASink,
   EDASinkRegistry,
-  type EDASink,
   type EDASinkDurableBatch,
   type EDASinkRawDurableBatch,
 } from "./sink-registry";
@@ -613,6 +613,113 @@ describe("paged sink startup replay", () => {
           );
         }),
     );
+
+  makeMethods(it).effect(
+    "shares a single historical replay across lagging projected sinks at the same cursor",
+    () =>
+      Effect.gen(function* () {
+        const zeroReads: Array<number> = [];
+        const delivered = Array.from({ length: 5 }, () => 0);
+        const sinks: ReadonlyArray<EDASink> = delivered.map((_, i) => ({
+          name: `shared.${i}`,
+          durable: {
+            process: (batch) =>
+              Effect.sync(() => {
+                delivered[i] = Number(batch.throughSeq);
+              }),
+          },
+        }));
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const checkpoints = yield* SinkCheckpointStore;
+            for (const sink of sinks) {
+              yield* checkpoints.commit(
+                EDASinkName.make(sink.name),
+                SequenceNumber.make(64),
+                undefined,
+              );
+            }
+            const registry = yield* EDASinkRegistry;
+            yield* registry.startSinkRunners({
+              initialProjection: projectionAt(132),
+              scope: yield* Effect.scope,
+              appendDurableBatch: unexpected,
+              publishEphemeral: unexpected,
+            });
+            yield* waitFor(() =>
+              Effect.gen(function* () {
+                for (const sink of sinks) {
+                  if ((yield* checkpoints.load(EDASinkName.make(sink.name))).afterSeq !== 132) {
+                    return false;
+                  }
+                }
+                return true;
+              }),
+            );
+            assert.deepStrictEqual(zeroReads, [0]);
+            assert.deepStrictEqual(delivered, [132, 132, 132, 132, 132]);
+          }).pipe(
+            Effect.provide(
+              harness(sinks, (store) => ({
+                ...store,
+                eventsAfter: (seq) => {
+                  if (seq === 0) zeroReads.push(seq);
+                  return store.eventsAfter(seq);
+                },
+              })),
+            ),
+          ),
+        );
+      }),
+  );
+
+  makeMethods(it).effect(
+    "closes runner-scoped background work when a sink returns EDASink.halt",
+    () =>
+      Effect.gen(function* () {
+        const fiberStarted = yield* Deferred.make<void>();
+        const fiberInterrupted = yield* Deferred.make<void>();
+        const haltedSink: EDASink = EDASink.make({
+          name: "halted-with-child",
+          state: "none",
+          durable: {
+            process: (_batch, ctx) =>
+              Effect.gen(function* () {
+                yield* ctx.forkScoped(
+                  Deferred.succeed(fiberStarted, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                    Effect.onInterrupt(() => Deferred.succeed(fiberInterrupted, undefined)),
+                  ),
+                );
+                yield* Deferred.await(fiberStarted);
+                return EDASink.halt("permanent downstream failure");
+              }),
+          },
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const checkpoints = yield* SinkCheckpointStore;
+            yield* checkpoints.commit(
+              EDASinkName.make(haltedSink.name),
+              SequenceNumber.make(131),
+              undefined,
+            );
+            const registry = yield* EDASinkRegistry;
+            yield* registry.startSinkRunners({
+              initialProjection: projectionAt(132),
+              scope: yield* Effect.scope,
+              appendDurableBatch: unexpected,
+              publishEphemeral: unexpected,
+            });
+            yield* Deferred.await(fiberInterrupted);
+            assert.strictEqual(
+              (yield* checkpoints.load(EDASinkName.make(haltedSink.name))).afterSeq,
+              131,
+            );
+          }).pipe(Effect.provide(harness([haltedSink]))),
+        );
+      }),
+  );
 });
 
 describe("sink staged-event recovery", () => {
@@ -805,7 +912,7 @@ describe("paged session recovery", () => {
           assert.strictEqual(snapshot.state.lastSeq, head);
           assert.deepStrictEqual(snapshot.state.messages, projection.reduced.messages);
           assert.strictEqual(snapshot.reducerStates.get(counter.name), head);
-          assert.deepStrictEqual(reads, [head, head]);
+          assert.deepStrictEqual(reads, [head]);
           yield* runtime.snapshot();
           const hydration = spans.filter((span) => span.name === "agent.session.hydrate");
           const initialization = spans.filter((span) => span.name === "agent.sinks.initialize");
@@ -901,10 +1008,7 @@ describe("paged session recovery", () => {
               const snapshot = yield* state.snapshotData();
               assert.deepStrictEqual(snapshot.reduced, reduceCommittedEvents(committed));
               assert.strictEqual(snapshot.reducerStates.get(counter.name), 132);
-              assert.deepStrictEqual(reads, [
-                checkpointKind === "valid" ? 17 : 0,
-                checkpointKind === "valid" ? 17 : 0,
-              ]);
+              assert.deepStrictEqual(reads, [checkpointKind === "valid" ? 17 : 0]);
             }).pipe(
               Effect.provide(
                 makeEdaTestLayer({

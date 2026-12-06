@@ -120,31 +120,25 @@ export class EDASessionQuery extends Context.Service<EDASessionQuery, EDASession
           Effect.gen(function* () {
             const live = yield* liveBus.subscribeQueue();
             const replayHead = (yield* sessionState.snapshot()).lastSeq;
-            // TODO(backpressure): this runCollect drains the store stream eagerly and buffers the
-            // whole durable reconnect prefix, defeating host-level paged replay/backpressure for
-            // slow clients. Stream this prefix into the live follow stream instead.
-            const replay = yield* store.eventsAfter(afterSeq).pipe(
-              Stream.filter((entry) => entry.position.seq <= replayHead),
+            const replay = store.eventsAfter(afterSeq).pipe(
+              Stream.takeWhile((entry) => entry.position.seq <= replayHead),
               Stream.map((entry) =>
                 PositionedEvent.make({
                   position: entry.position,
                   event: durableEventEnvelope(entry.event),
                 }),
               ),
-              Stream.runCollect,
-              Effect.map((events) => Array.from(events)),
             );
             const activeTurnReplay = yield* liveBus.activeTurnReplay();
             const pendingLive = (yield* PubSub.takeUpTo(live, Number.POSITIVE_INFINITY)).filter(
               (event) => shouldEmitLiveEvent(event, replayHead),
             );
             const reconnectPrefix: ReadonlyArray<PositionedEvent> = Array.from(
-              uniquePositionedEvents([...replay, ...activeTurnReplay.events, ...pendingLive]),
+              uniquePositionedEvents([...activeTurnReplay.events, ...pendingLive]),
             ).sort(comparePositionedEvents);
             yield* annotateEdaSpan({
               "eda.seq.after": afterSeq,
               "eda.seq.head": replayHead,
-              "eda.replay.events": replay.length,
               "eda.live.active_turn_events": activeTurnReplay.events.length,
               "eda.live.active_turn_overflowed": activeTurnReplay.overflowed,
               "eda.live.buffered_events": pendingLive.length,
@@ -152,7 +146,51 @@ export class EDASessionQuery extends Context.Service<EDASessionQuery, EDASession
             const follow: Stream.Stream<PositionedEvent> = Stream.fromEffectRepeat(
               PubSub.take(live),
             ).pipe(Stream.filter((event) => shouldEmitLiveEvent(event, replayHead)));
-            return Stream.fromIterable(reconnectPrefix).pipe(Stream.concat(follow));
+            const emittedKeys = new Set<string>();
+            const markEmitted = (event: PositionedEvent): boolean => {
+              const key = positionedEventKey(event);
+              if (emittedKeys.has(key)) return false;
+              emittedKeys.add(key);
+              return true;
+            };
+            const dedupedFollow = follow.pipe(
+              Stream.filter((event) => !emittedKeys.has(positionedEventKey(event))),
+            );
+            if (reconnectPrefix.length === 0) {
+              return replay.pipe(Stream.filter(markEmitted), Stream.concat(dedupedFollow));
+            }
+            return Stream.suspend(() => {
+              let offset = 0;
+              // Ephemerals can be anchored inside the durable prefix. Merge that bounded
+              // buffer as rows arrive, leaving SQLite in control of replay page size.
+              return replay.pipe(
+                Stream.chunks,
+                Stream.map((page) => {
+                  const merged: PositionedEvent[] = [];
+                  for (const durable of page) {
+                    let buffered = reconnectPrefix[offset];
+                    while (
+                      buffered !== undefined &&
+                      comparePositionedEvents(buffered, durable) < 0
+                    ) {
+                      if (markEmitted(buffered)) merged.push(buffered);
+                      buffered = reconnectPrefix[++offset];
+                    }
+                    if (markEmitted(durable)) merged.push(durable);
+                  }
+                  return merged;
+                }),
+                Stream.flattenIterable,
+                Stream.concat(
+                  Stream.suspend(() =>
+                    Stream.fromIterable(reconnectPrefix.slice(offset)).pipe(
+                      Stream.filter(markEmitted),
+                    ),
+                  ),
+                ),
+                Stream.concat(dedupedFollow),
+              );
+            });
           }).pipe(
             Effect.withSpan("agent.events.follow", {
               attributes: { "eda.seq.after": afterSeq },
@@ -195,13 +233,16 @@ const comparePositionedEvents = (left: PositionedEvent, right: PositionedEvent):
   return seq === 0 ? left.position.subSeq - right.position.subSeq : seq;
 };
 
+const positionedEventKey = (event: PositionedEvent): string =>
+  `${event.position.seq}:${event.position.subSeq}:${event.event.eventId}`;
+
 const uniquePositionedEvents = (
   events: ReadonlyArray<PositionedEvent>,
 ): ReadonlyArray<PositionedEvent> => {
   const seen = new Set<string>();
   const output: PositionedEvent[] = [];
   for (const event of events) {
-    const key = `${event.position.seq}:${event.position.subSeq}:${event.event.eventId}`;
+    const key = positionedEventKey(event);
     if (seen.has(key)) {
       continue;
     }
