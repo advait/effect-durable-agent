@@ -77,43 +77,37 @@ export class EDASessionQuery extends Context.Service<EDASessionQuery, EDASession
           requestId: RunRequestId,
         ) {
           const head = (yield* sessionState.snapshot()).lastSeq;
-          let outcome: RunRequestOutcome = { _tag: "Unknown" };
-          yield* store.eventsAfter(SequenceNumber.make(0)).pipe(
-            Stream.takeWhile((entry) => entry.position.seq <= head),
-            Stream.runForEach((entry) =>
-              Effect.sync(() => {
-                const event = entry.event;
-                if (event.namespace !== effectDurableAgentNamespace) return;
-                switch (event.type) {
-                  case "RunSchedulingRequested":
-                    if (event.payload.requestId === requestId) outcome = { _tag: "Waiting" };
-                    break;
-                  case "RunSchedulingInvalidated":
-                    if (event.payload.requestId === requestId) outcome = { _tag: "Invalidated" };
-                    break;
-                  case "RunSchedulingGranted": {
-                    const grant = event.payload;
-                    if (grant.requestId === requestId)
-                      outcome = { _tag: "Granted", runId: grant.runId, status: "Running" };
-                    break;
-                  }
-                  case "RunCompleted":
-                    if (outcome._tag === "Granted" && event.payload.runId === outcome.runId)
-                      outcome = { ...outcome, status: "Completed" };
-                    break;
-                  case "RunFailed":
-                    if (outcome._tag === "Granted" && event.payload.runId === outcome.runId)
-                      outcome = { ...outcome, status: "Failed" };
-                    break;
-                  case "RunInterrupted":
-                    if (outcome._tag === "Granted" && event.payload.runId === outcome.runId)
-                      outcome = { ...outcome, status: "Interrupted" };
-                    break;
-                }
-              }),
-            ),
-          );
-          return outcome;
+          const [latest] = yield* store.queryEventsByKey({
+            family: "request",
+            entityKey: requestId,
+            throughSeq: head,
+            order: "desc",
+            limit: 1,
+          });
+          const event = latest?.event;
+          if (latest === undefined || event?.namespace !== effectDurableAgentNamespace)
+            return { _tag: "Unknown" } as const;
+          if (event.type === "RunSchedulingRequested") return { _tag: "Waiting" } as const;
+          if (event.type === "RunSchedulingInvalidated") return { _tag: "Invalidated" } as const;
+          if (event.type !== "RunSchedulingGranted") return { _tag: "Unknown" } as const;
+          const { runId } = event.payload;
+          const [terminal] = yield* store.queryEventsByKey({
+            family: "_eda.runTerminal",
+            limit: 1,
+            entityKey: runId,
+            throughSeq: head,
+            afterSeq: latest.position.seq,
+            order: "desc",
+          });
+          const status =
+            terminal?.event.type === "RunCompleted"
+              ? "Completed"
+              : terminal?.event.type === "RunFailed"
+                ? "Failed"
+                : terminal?.event.type === "RunInterrupted"
+                  ? "Interrupted"
+                  : "Running";
+          return { _tag: "Granted", runId, status } satisfies RunRequestOutcome;
         }),
         snapshot: () => snapshot,
         eventsAfter: (afterSeq: SequenceNumber) =>

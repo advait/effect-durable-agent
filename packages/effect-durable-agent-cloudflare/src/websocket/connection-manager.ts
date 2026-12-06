@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 
 import type { ReducedState } from "effect-durable-agent/domain/reduced-state";
@@ -232,7 +233,15 @@ export class EDAWebSocketConnectionManager<ProjectionState extends object = neve
       return;
     }
     const frame = await Effect.runPromise(
-      this.decodeClientMessage(message, state).pipe(Effect.option),
+      this.decodeClientMessage(message, state).pipe(
+        Effect.tapError((error) =>
+          Effect.logWarning("EDA WebSocket client frame decode failed", {
+            subscriberId: state.subscriberId,
+            issue: Schema.isSchemaError(error) ? error.issue._tag : "InvalidFrame",
+          }),
+        ),
+        Effect.option,
+      ),
     );
     if (frame._tag === "None") {
       this.close(webSocket, EDA_WS_CLOSE_PROTOCOL_ERROR, "protocol");
@@ -602,7 +611,16 @@ export class EDAWebSocketConnectionManager<ProjectionState extends object = neve
   ): Promise<ProjectionState | undefined> {
     const projection = this.resolveProjection(id);
     if (projection === undefined) return undefined;
-    const decoded = await Effect.runPromise(projection.decodeState(encoded).pipe(Effect.option));
+    const decoded = await Effect.runPromise(
+      projection.decodeState(encoded).pipe(
+        Effect.tapError((error) =>
+          Effect.logWarning("EDA WebSocket projection state decode failed", {
+            issue: Schema.isSchemaError(error) ? error.issue._tag : "InvalidState",
+          }),
+        ),
+        Effect.option,
+      ),
+    );
     return decoded._tag === "Some" ? decoded.value : undefined;
   }
 }

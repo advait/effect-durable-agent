@@ -85,10 +85,21 @@ export interface EDAInferenceContext extends EDAMiddlewareContext {
   readonly toolkit: EDAModelToolkit | undefined;
   readonly toolChoice: LanguageModel.ToolChoice<string> | undefined;
 }
-/** Transform a single inference before its first provider attempt. Transforms run in registration order. */
+/** State and prepared request captured at the start of a 1-based provider attempt. */
+export interface EDAInferenceAttemptContext extends EDAInferenceContext {
+  readonly attempt: number;
+}
+export interface EDAInferenceAttemptTransform extends EDAInferenceTransform {
+  readonly shortCircuit?: EDAInferenceStream;
+}
 export interface EDAInferenceMiddleware {
   readonly name?: string;
-  readonly beforeInference: (
+  /** Runs on each attempt with fresh session state and the base prepared prompt. */
+  readonly beforeAttempt?: (
+    context: EDAInferenceAttemptContext,
+  ) => Effect.Effect<EDAInferenceAttemptTransform, AiError.AiError>;
+  /** Runs once, before the retry loop. Transforms compose in registration order. */
+  readonly beforeInference?: (
     context: EDAInferenceContext,
   ) => Effect.Effect<EDAInferenceTransform, AiError.AiError>;
 }

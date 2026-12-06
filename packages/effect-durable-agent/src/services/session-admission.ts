@@ -181,10 +181,11 @@ export const makeAppEventAdmission = (appEvents: AppEventCodec | undefined): App
       }
       const stored = { ...event, payload: payload.success };
       const bytes = jsonBytes(stored.payload);
-      if (bytes > maxAppEventBytes) {
+      const limit = isFramework ? 1_048_576 : maxAppEventBytes;
+      if (bytes > limit) {
         return refuse(
           "event_too_large",
-          `${describe(event)} payload is ${bytes} bytes; the limit is ${maxAppEventBytes} bytes`,
+          `${describe(event)} payload is ${bytes} bytes; the limit is ${limit} bytes`,
         );
       }
       try {

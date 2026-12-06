@@ -196,6 +196,9 @@ export interface EdaTestLayerOptions extends EDAMiddlewareOptions {
   /** Test/convenience schema-only tools; execution fails unless `toolkit` is provided. */
   readonly toolSchemas?: ReadonlyMap<string, ToolParamsSchema>;
   /** Durable prefix used when constructing a fresh in-memory runtime for recovery tests. */
+  readonly eventKeyExtractors?: ReadonlyArray<
+    import("../services/session-store").EDAEventKeyExtractor
+  >;
   readonly seedEvents?: ReadonlyArray<DurableEventEnvelope>;
   /** Fixed wall-clock for event timestamps; defaults to `testNowMs`. */
   readonly nowMs?: number;
@@ -231,8 +234,8 @@ export interface EdaTestLayerOptions extends EDAMiddlewareOptions {
 export const makeEdaTestLayer = (options: EdaTestLayerOptions) => {
   const BaseStore =
     options.seedEvents === undefined
-      ? EDASessionStore.InMemory(options.sessionId)
-      : EDASessionStore.InMemorySeeded(options.sessionId, options.seedEvents);
+      ? EDASessionStore.InMemory(options.sessionId, options)
+      : EDASessionStore.InMemorySeeded(options.sessionId, options.seedEvents, options);
   const wrapStore =
     options.appEvents === undefined
       ? options.wrapStore

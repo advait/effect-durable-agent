@@ -19,6 +19,7 @@ import {
   ToolCallId,
   TurnId,
 } from "../types/core";
+import { makeRootEDAEventTrace } from "../types/tracing";
 import { ProviderPartId, UnixEpochMillis } from "../types/events";
 import { EDASessionStore } from "./session-store";
 import { LiveEventBus } from "./live-event-bus";
@@ -151,6 +152,118 @@ describe("InferenceRunner", () => {
       "inner",
       "outer",
     ]);
+  });
+
+  it("consumes a wrapped short-circuit stream without invoking streamText", async () => {
+    let calls = 0,
+      parts = 0;
+    const layer = makeEdaTestLayer({
+      sessionId: SessionId.make(SESSION_ID),
+      onStreamText: () => {
+        calls++;
+      },
+      inferenceMiddleware: [
+        {
+          beforeAttempt: ({ attempt }) =>
+            Effect.succeed({
+              shortCircuit: Stream.make(
+                Response.makePart("finish", {
+                  reason: "stop",
+                  usage: usage(),
+                  response: undefined,
+                }),
+              ),
+              wrapStream: (stream) =>
+                stream.pipe(
+                  Stream.tap(() =>
+                    Effect.sync(() => {
+                      parts += attempt;
+                    }),
+                  ),
+                ),
+            }),
+        },
+      ],
+    });
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* (yield* InferenceRunner).runInference({
+          ...inferenceInput,
+          prompt: "test",
+          eventSink: yield* SessionState,
+        });
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(result.terminal._tag).toBe("InferenceRunFinished");
+    expect({ calls, parts }).toEqual({ calls: 0, parts: 1 });
+  });
+
+  it("prepares retry prompts from the base prompt and a fresh session snapshot", async () => {
+    const attempts: number[] = [],
+      heads: number[] = [],
+      prompts: Prompt.Prompt[] = [];
+    const layer = makeEdaTestLayer({
+      sessionId: SessionId.make(SESSION_ID),
+      parts: [
+        Stream.make(
+          Response.makePart("error", { error: { code: "server_is_overloaded", message: "retry" } }),
+        ),
+        Stream.make(
+          Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+        ),
+      ],
+      onStreamText: ({ prompt }) => prompts.push(prompt),
+      inferenceMiddleware: [
+        {
+          beforeInference: () => Effect.succeed({ prompt: "base" }),
+          beforeAttempt: (ctx) => {
+            expect(ctx.prompt).toEqual(Prompt.make("base"));
+            attempts.push(ctx.attempt);
+            heads.push(ctx.state.lastSeq);
+            return Effect.succeed({ prompt: `attempt ${ctx.attempt}` });
+          },
+        },
+      ],
+      clock: "live",
+    });
+    const result = await Effect.gen(function* () {
+      const state = yield* SessionState;
+      const runner = yield* InferenceRunner;
+      const run = yield* Effect.forkChild(
+        runner.runInference({ ...inferenceInput, prompt: "initial", eventSink: state }),
+      );
+      yield* Effect.yieldNow;
+      expect(attempts).toEqual([1]);
+      yield* state.appendDurable({
+        namespace: "test",
+        type: "Changed",
+        schemaVersion: 1,
+        durability: "durable",
+        sessionId: SessionId.make(SESSION_ID),
+        eventId: EventId.make("018f6bd5-2f2a-7b1e-8f1d-1f2e3d4c5b6a"),
+        createdAtMs: UnixEpochMillis.make(1),
+        trace: makeRootEDAEventTrace(),
+        payload: {},
+      });
+      yield* TestClock.adjust(Duration.seconds(2));
+      return yield* Fiber.join(run);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layer,
+          TestClock.layer(),
+          Layer.succeed(InferenceResilienceConfig, {
+            ...defaultInferenceResiliencePolicy,
+            jitter: false,
+          }),
+        ),
+      ),
+      Effect.runPromise,
+    );
+    expect(result.terminal._tag).toBe("InferenceRunFinished");
+    expect(attempts).toEqual([1, 2]);
+    expect(heads).toEqual([1, 2]);
+    expect(prompts).toEqual([Prompt.make("attempt 1"), Prompt.make("attempt 2")]);
   });
 
   it("records a typed middleware failure before attempting the provider", async () => {

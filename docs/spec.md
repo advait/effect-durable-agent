@@ -427,7 +427,7 @@ No `await`, model/tool calls, publishing, or external I/O may occur inside the t
 
 ### Current limits
 
-- Serialized JSON payloads are guarded below Cloudflare’s 2 MB SQL value/row limit (current hard cap around 1.5 MB).
+- Event facts above 1,000,000 UTF-8 bytes span multiple SQLite rows. Framework sidecars and reducer checkpoint values have a 1,500,000-byte cap.
 - Every app-written durable event (`submit`, decider drafts, `ctx.emitDurable`, `ctx.stageDurable`)
   passes the same checks before the append, none of them a store error, so a refusal leaves the
   runtime usable. The store keeps the payload's JSON form, `JSON.parse(JSON.stringify(payload))`,
@@ -437,7 +437,7 @@ No `await`, model/tool calls, publishing, or external I/O may occur inside the t
     whose value is `undefined` (no `Redacted`, `Option`, `Date` or class instance, no `undefined`
     in an array, no non-finite number). Anything else would be written as whatever
     `JSON.stringify` makes of it. Code `payload_not_json`;
-  - the JSON payload is at most `maxAppEventBytes` (1 MiB, below every host's row cap). Code
+  - the JSON payload is at most `maxAppEventBytes` (16,000,000 UTF-8 bytes for app events, 1 MiB for framework submissions). Code
     `event_too_large`;
   - the event with its JSON payload decodes with the `appEvents` schema when its namespace is
     registered, and with its framework schema when it is an allowlisted framework event. A

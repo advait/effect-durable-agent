@@ -784,3 +784,8 @@ export type {
   EDAWatchdogRecycleEvent,
   EDAWatchdogStatus,
 } from "./runtime/session-runtime";
+
+export {
+  migrateAndCheckpointDurableObject,
+  type EDAMigrationCheckpointResult,
+} from "./migrate-and-checkpoint";

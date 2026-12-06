@@ -16,13 +16,19 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import {
   foldFrameworkBatch,
-  foldReducedState,
+  type CommandRecord,
   initialReducedState,
   type ReducedState,
 } from "../domain/reduced-state";
 import { deriveCommandQueues } from "../domain/command-queues";
-import { EDAReducerRegistry, type EDAReducerStateSnapshot } from "./reducer-registry";
-import { EventId, SessionId, SequenceNumber } from "../types/core";
+import { hydrateSessionState } from "./session-hydration";
+export { EDASinkName } from "./sink-checkpoint-store";
+import {
+  EDAReducerRegistry,
+  makeReducerRegistry,
+  type EDAReducerStateSnapshot,
+} from "./reducer-registry";
+import { type CommandId, EventId, SessionId, SequenceNumber } from "../types/core";
 import type {
   DurableEventEnvelope,
   EphemeralEventEnvelope,
@@ -85,6 +91,7 @@ export interface EDASinkCheckpoint {
 
 /** Capabilities exposed to sink processors without granting raw store or bus access. */
 export interface EDASinkContext {
+  readonly lookupCommand: EDASessionStoreShape["loadCommandRecord"];
   readonly sessionId: SessionId;
   /** Sink-owned checkpoint state, serialized with cursor commits and background writes. */
   readonly checkpoint: EDASinkCheckpoint;
@@ -129,10 +136,11 @@ interface EDADurableSinkOptions {
 
 /** Default durable consumer with framework and app projections at each cursor window. */
 export interface EDAProjectedDurableSinkDefinition extends EDADurableSinkOptions {
+  readonly slices?: ReadonlyArray<string>;
   readonly process: (
     batch: EDASinkDurableBatch,
     ctx: EDASinkContext,
-  ) => Effect.Effect<void | EDASinkHalt, SessionCommandAdmissionConflict>;
+  ) => Effect.Effect<void | EDASinkHalt, SessionCommandAdmissionConflict | EDASessionStoreError>;
 }
 
 /** Raw consumer that never hydrates, folds, or retains a session projection. */
@@ -140,7 +148,7 @@ export interface EDARawDurableSinkDefinition extends EDADurableSinkOptions {
   readonly process: (
     batch: EDASinkRawDurableBatch,
     ctx: EDASinkContext,
-  ) => Effect.Effect<void | EDASinkHalt, SessionCommandAdmissionConflict>;
+  ) => Effect.Effect<void | EDASinkHalt, SessionCommandAdmissionConflict | EDASessionStoreError>;
 }
 
 /** Durable sink definition backed by a checkpoint and an app-owned delivery policy. */
@@ -170,6 +178,7 @@ interface EDASinkOptions {
 
 /** Existing consumers receive framework and app projections unless explicitly opted out. */
 export interface EDAProjectedSink extends EDASinkOptions {
+  readonly slices?: ReadonlyArray<string>;
   readonly state?: "projected";
   readonly durable?: EDAProjectedDurableSinkDefinition;
 }
@@ -217,10 +226,14 @@ export const EDASink = {
     sink: Omit<EDAProjectedSink, "durable"> & {
       readonly durable: {
         readonly batchSize?: number;
+        readonly slices?: ReadonlyArray<string>;
         readonly process: (
           batch: EDASinkDurableBatch<E>,
           ctx: EDASinkContext,
-        ) => Effect.Effect<void | EDASinkHalt, SessionCommandAdmissionConflict>;
+        ) => Effect.Effect<
+          void | EDASinkHalt,
+          SessionCommandAdmissionConflict | EDASessionStoreError
+        >;
       };
     },
   ): EDAProjectedSink => ({
@@ -339,6 +352,7 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
       checkpoint: EDASinkCheckpoint,
     ): EDASinkContext => ({
       sessionId: session.sessionId,
+      lookupCommand: store.loadCommandRecord,
       checkpoint,
       events: eventFactory,
       makeEventId: ids.makeEventId,
@@ -366,6 +380,7 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
     });
 
     const deferredByCursor = new Map<number, number>();
+    const hydrationSlices = new Map<number, Set<string>>();
     const sharedHydrations = new Map<
       number,
       {
@@ -374,18 +389,14 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
       }
     >();
 
-    const hydrateCursorFromGenesis = (cursor: SequenceNumber, sinkNameForSpan: string) =>
+    const hydrateSinkProjection = (cursor: SequenceNumber, sinkNameForSpan: string) =>
       Effect.gen(function* () {
-        let reduced = initialReducedState;
-        let reducerStates = reducerRegistry.initial;
-        yield* store.eventsAfter(SequenceNumber.make(0)).pipe(
-          Stream.takeWhile((event) => event.position.seq <= cursor),
-          Stream.runForEachArray((page) =>
-            Effect.sync(() => {
-              reduced = foldFrameworkBatch(reduced, page, { skipCommandQueues: true }).state;
-              reducerStates = reducerRegistry.reduce(reducerStates, page);
-            }),
-          ),
+        const selected = hydrationSlices.get(cursor);
+        const reducers = reducerRegistry.reducers.filter((r) => selected?.has(r.name));
+        const { state: reduced, reducerStates } = yield* hydrateSessionState(
+          store,
+          reducers,
+          cursor,
         );
         if (reduced.lastSeq !== cursor) {
           return yield* new EDASessionStoreError({
@@ -423,6 +434,15 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
       const storedCheckpoint = yield* checkpointStore.load(sinkName);
       const checkpointRef = yield* SynchronizedRef.make(storedCheckpoint);
       const checkpoint = makeSinkCheckpoint(checkpointStore, sinkName, checkpointRef);
+      const slices = sink.state === "none" ? [] : (sink.slices ?? sink.durable?.slices);
+      const scoped =
+        slices === undefined
+          ? reducerRegistry
+          : makeReducerRegistry(reducerRegistry.reducers.filter((r) => slices.includes(r.name)));
+      const selectSlices = (states: EDAReducerStateSnapshot) =>
+        slices === undefined
+          ? states
+          : new Map(scoped.reducers.map((r) => [r.name, states.get(r.name)]));
       const cursor = storedCheckpoint.afterSeq;
       const cursorRef = yield* Ref.make(cursor);
       if (cursor > initialHead) {
@@ -431,6 +451,9 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
         });
       }
       if (sink.state !== "none" && cursor > 0 && cursor < initialHead) {
+        const names = hydrationSlices.get(cursor) ?? new Set<string>();
+        for (const r of scoped.reducers) names.add(r.name);
+        hydrationSlices.set(cursor, names);
         deferredByCursor.set(cursor, (deferredByCursor.get(cursor) ?? 0) + 1);
       }
       // Keep only an exact projection seed; lagging workers reconstruct in their own scope.
@@ -440,10 +463,10 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
           : cursor === initialHead
             ? {
                 reduced: initialProjection.reduced,
-                reducerStates: initialProjection.reducerStates,
+                reducerStates: selectSlices(initialProjection.reducerStates),
               }
             : cursor === 0
-              ? { reduced: initialReducedState, reducerStates: reducerRegistry.initial }
+              ? { reduced: initialReducedState, reducerStates: scoped.initial }
               : undefined,
       );
       const runnerScope = yield* Scope.fork(scope);
@@ -457,7 +480,7 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
         const shareCount = deferredByCursor.get(cursor) ?? 1;
         let hydrated: SinkProjection;
         if (shareCount <= 1) {
-          hydrated = yield* hydrateCursorFromGenesis(cursor, sink.name);
+          hydrated = yield* hydrateSinkProjection(cursor, sink.name);
         } else {
           let shared = sharedHydrations.get(cursor);
           if (shared === undefined) {
@@ -468,7 +491,7 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
             const exit = yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
                 const outcome = yield* Effect.exit(
-                  restore(hydrateCursorFromGenesis(cursor, sink.name)),
+                  restore(hydrateSinkProjection(cursor, sink.name)),
                 );
                 entry.remaining -= 1;
                 if (entry.remaining <= 0 || Exit.isFailure(outcome)) {
@@ -494,6 +517,7 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
             );
           }
         }
+        hydrated = { ...hydrated, reducerStates: selectSlices(hydrated.reducerStates) };
         yield* Ref.set(state, hydrated);
         return hydrated;
       });
@@ -515,14 +539,18 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
         const last = fresh.at(-1);
         if (last === undefined) return;
         const throughSeq = last.position.seq;
+        let pruned: Map<CommandId, CommandRecord> | undefined;
         const nextProjection =
           sink.state === "none"
             ? undefined
             : yield* Effect.gen(function* () {
                 const current = yield* ensureProjection();
                 return {
-                  reduced: foldReducedState(current.reduced, fresh),
-                  reducerStates: reducerRegistry.reduce(current.reducerStates, fresh),
+                  reduced: foldFrameworkBatch(current.reduced, fresh, {
+                    onPrunedCommand: (record) =>
+                      (pruned ??= new Map()).set(record.commandId, record),
+                  }).state,
+                  reducerStates: scoped.reduce(current.reducerStates, fresh),
                 };
               });
         const eventsForSink =
@@ -581,7 +609,15 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
                   stateAfter: nextProjection.reduced,
                   reducerStates: nextProjection.reducerStates,
                 },
-                context,
+                {
+                  ...context,
+                  lookupCommand: (id) => {
+                    const record = nextProjection.reduced.commands.get(id) ?? pruned?.get(id);
+                    return record === undefined
+                      ? store.loadCommandRecord(id)
+                      : Effect.succeed(record);
+                  },
+                },
               );
             });
             const ack = yield* delivery;

@@ -1,6 +1,7 @@
 import {
   Middleware,
   type EDAInferenceContext,
+  type EDAInferenceAttemptContext,
   type EDAInferenceStream,
   type EDAInferenceTransform,
 } from "./middleware";
@@ -181,6 +182,8 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
   const models = yield* ModelResolver;
   const toolRegistry = yield* EDAToolRegistry;
   const middleware = (yield* Middleware).inferenceMiddleware ?? [];
+  const inferenceHooks = middleware.flatMap((hook) => hook.beforeInference ?? []);
+  const attemptHooks = middleware.flatMap((hook) => hook.beforeAttempt ?? []);
 
   const recordPart = (
     eventSink: SessionEventSink,
@@ -553,7 +556,7 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
           const preparedPrompt =
             models.preparePrompt?.(input.modelSelection, Prompt.make(input.prompt)) ??
             Prompt.make(input.prompt);
-          let request: {
+          const request: {
             prompt: Prompt.Prompt;
             toolkit: EDAModelToolkit | undefined;
             toolChoice: EDAInferenceContext["toolChoice"];
@@ -563,16 +566,16 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
             toolChoice: undefined,
           };
           const wrappers: NonNullable<EDAInferenceTransform["wrapStream"]>[] = [];
-          if (middleware.length > 0) {
+          if (inferenceHooks.length > 0) {
             const registry = input.eventSink.registry;
             if (registry === undefined)
               return yield* Effect.die(
                 new Error("Inference middleware requires a live session registry"),
               );
             const snapshot = yield* input.eventSink.snapshotData();
-            for (const hook of middleware) {
+            for (const hook of inferenceHooks) {
               const transform = yield* Effect.result(
-                hook.beforeInference({
+                hook({
                   ...inferenceIdentity,
                   sessionId: started.event.sessionId,
                   modelSelection: input.modelSelection,
@@ -613,21 +616,62 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
             const attempt = yield* Ref.updateAndGet(attemptsRef, (count) => count + 1);
             yield* Ref.set(stateRef, initialState);
             const hasOutputRef = yield* Ref.make(false);
-            const source = (
-              languageModel.streamText({
-                prompt: request.prompt,
-                ...(request.toolChoice === undefined ? {} : { toolChoice: request.toolChoice }),
-                disableToolCallResolution: true,
-                ...(request.toolkit === undefined ? {} : { toolkit: request.toolkit }),
-              } as never) as Stream.Stream<
-                Response.StreamPart<Record<string, never>>,
-                AiError.AiError
-              >
-            ).pipe(Stream.map((part) => part as InferenceRunnerStreamPart));
-            const providerStream = wrappers.reduceRight<EDAInferenceStream>(
-              (stream, wrap) => wrap(stream),
-              source,
-            );
+            const streamFor = (next: typeof request) =>
+              (
+                languageModel.streamText({
+                  prompt: next.prompt,
+                  ...(next.toolChoice === undefined ? {} : { toolChoice: next.toolChoice }),
+                  disableToolCallResolution: true,
+                  ...(next.toolkit === undefined ? {} : { toolkit: next.toolkit }),
+                } as never) as Stream.Stream<
+                  Response.StreamPart<Record<string, never>>,
+                  AiError.AiError
+                >
+              ).pipe(Stream.map((part) => part as InferenceRunnerStreamPart));
+            const provider = (
+              next: typeof request,
+              wrapped: typeof wrappers,
+              replacement?: EDAInferenceStream,
+            ) =>
+              wrapped.reduceRight<EDAInferenceStream>(
+                (stream, wrap) => wrap(stream),
+                replacement ?? streamFor(next),
+              );
+            const providerStream =
+              attemptHooks.length === 0
+                ? provider(request, wrappers)
+                : Stream.unwrap(
+                    Effect.gen(function* () {
+                      const registry = input.eventSink.registry;
+                      if (registry === undefined)
+                        return yield* Effect.die(
+                          new Error("Inference middleware requires a live session registry"),
+                        );
+                      const snapshot = yield* input.eventSink.snapshotData();
+                      const next = { ...request };
+                      const wrapped = [...wrappers];
+                      let replacement: EDAInferenceStream | undefined;
+                      for (const hook of attemptHooks) {
+                        const context: EDAInferenceAttemptContext = {
+                          ...next,
+                          ...inferenceIdentity,
+                          attempt,
+                          sessionId: started.event.sessionId,
+                          modelSelection: input.modelSelection,
+                          state: snapshot.reduced,
+                          reducerStates: snapshot.reducerStates,
+                          registry,
+                        };
+                        const delta = yield* hook(context);
+                        if (delta.prompt !== undefined) next.prompt = Prompt.make(delta.prompt);
+                        if ("toolkit" in delta) next.toolkit = delta.toolkit;
+                        if ("toolChoice" in delta) next.toolChoice = delta.toolChoice;
+                        if (delta.wrapStream !== undefined) wrapped.push(delta.wrapStream);
+                        replacement = delta.shortCircuit ?? replacement;
+                      }
+                      return provider(next, wrapped, replacement);
+                    }),
+                  );
             // Start the per-chunk idle timer only after the first part opens the stream so HTTP
             // response acquisition and transport retries (e.g. a 125 s Cloudflare 524) are never
             // cut short by the post-open idle budget.

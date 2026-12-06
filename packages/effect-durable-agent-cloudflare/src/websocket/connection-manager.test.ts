@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { initialReducedState, type ReducedState } from "effect-durable-agent/domain/reduced-state";
 import { SessionEventObserver } from "effect-durable-agent/services/session-event-observer";
@@ -304,6 +304,31 @@ describe("EDAWebSocketConnectionManager projection context", () => {
 });
 
 describe("EDAWebSocketConnectionManager", () => {
+  it("closes an invalid client frame with one warning free of client data", async () => {
+    const manager = new EDAWebSocketConnectionManager({
+      isSessionReady: () => true,
+      prepareSession: async () => {},
+      readEventPage: async () => pageAfter(0, 0),
+    });
+    const socket = new TestWebSocket();
+    await manager.accept({
+      webSocket: socket.asWebSocket(),
+      sessionId: SESSION_ID,
+      trace: TRACE,
+      afterSeq: SequenceNumber.make(0),
+    });
+    const warning = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await manager.message(socket.asWebSocket(), "malformed-private-client-text");
+      expect(socket.closeReason).toBe("protocol");
+      expect(warning.mock.calls).toHaveLength(1);
+      const messages = JSON.stringify(warning.mock.calls);
+      expect(messages).toContain("EDA WebSocket client frame decode failed");
+      expect(messages).not.toContain("private-client-text");
+    } finally {
+      warning.mockRestore();
+    }
+  });
   it("coalesces catch-up reads reopened by a batch of suppressed frames", async () => {
     const events = Array.from({ length: 16 }, (_, index) => durableEventAt(index + 1));
     const readCursors: number[] = [];
@@ -354,7 +379,9 @@ class TestWebSocket {
     this.sentCount += 1;
   }
 
-  close(code?: number): void {
+  closeReason?: string;
+  close(code?: number, reason?: string): void {
+    this.closeReason = reason;
     this.closeCode = code;
   }
 

@@ -1,3 +1,5 @@
+import { hydrateSessionState, buildReducerCheckpointSnapshot } from "./session-hydration";
+export { hydrateSessionState, buildReducerCheckpointSnapshot } from "./session-hydration";
 import {
   Middleware,
   decorate,
@@ -6,12 +8,9 @@ import {
 } from "./middleware";
 import { AtomRegistry } from "effect/reactivity";
 import {
-  emptyRunBudgets,
   foldRunBudgets,
-  oldestOpenRunReplayAfterSeq,
   publishSessionAtoms,
   sessionAtoms,
-  type RunBudgets,
   type EDASessionRegistry,
 } from "./session-atoms";
 import { CommandAdmittedEvent } from "../types/events";
@@ -43,13 +42,7 @@ import {
 import {
   activeTurnIdentityForCommand,
   classifyRecoverableWork,
-  decodeReducedStateCheckpoint,
-  encodeReducedStateCheckpoint,
   foldFrameworkBatch,
-  frameworkReducedStateReducerName,
-  frameworkReducedStateReducerSchemaVersion,
-  initialReducedState,
-  reducedStateCheckpointEventSeqs,
   type CommandRecord,
   type ReducedState,
   type ToolCallRecord,
@@ -105,9 +98,6 @@ import {
   EDASessionStore,
   EDASessionStoreError,
   hasEDASessionStoreError,
-  type EDAReducerCheckpoint,
-  type EDASessionStoreShape,
-  type SaveReducerCheckpointInput,
   type SinkCursorCommit,
 } from "./session-store";
 import { CompactionRunner } from "./compaction";
@@ -116,14 +106,7 @@ import { IdGenerator } from "./id-generator";
 import { EDAKeepAlive } from "./keep-alive";
 import { LiveEventBus } from "./live-event-bus";
 import { buildEDAPrompt, EDAPromptProjector } from "./prompt-projector";
-import {
-  decodeReducerState,
-  encodeReducerState,
-  EDAReducerRegistry,
-  reducerSchemaVersion,
-  type EDAReducer,
-  type EDAReducerStateSnapshot,
-} from "./reducer-registry";
+import { EDAReducerRegistry, type EDAReducerStateSnapshot } from "./reducer-registry";
 import { EDASinkRegistry } from "./sink-registry";
 import { SessionContext } from "./session-context";
 import { RunScheduler } from "./run-scheduler";
@@ -181,14 +164,6 @@ interface SessionStateData {
   readonly reduced: ReducedState;
   readonly reducerStates: EDAReducerStateSnapshot;
   readonly ephemeral: EphemeralAnchorState;
-}
-
-interface HydratedSessionState {
-  readonly state: ReducedState;
-  readonly budgets: RunBudgets;
-  readonly frameworkCheckpointSeq: SequenceNumber;
-  readonly reducerStates: EDAReducerStateSnapshot;
-  readonly appCheckpointSeq?: SequenceNumber;
 }
 
 interface ReducerCheckpointSnapshot {
@@ -588,32 +563,12 @@ const makeLiveSessionState = Effect.gen(function* () {
       }),
     );
 
-  const buildReducerCheckpointSnapshot = (
-    snapshot: ReducerCheckpointSnapshot,
-  ): ReadonlyArray<SaveReducerCheckpointInput> => [
-    {
-      name: frameworkReducedStateReducerName,
-      schemaVersion: frameworkReducedStateReducerSchemaVersion,
-      throughSeq: snapshot.reduced.lastSeq,
-      payload: encodeReducedStateCheckpoint(snapshot.reduced),
-      updatedAtMs: snapshot.updatedAtMs,
-    },
-    ...reducerRegistry.reducers.map((reducer) => ({
-      name: reducer.name,
-      schemaVersion: reducerSchemaVersion(reducer),
-      throughSeq: snapshot.reduced.lastSeq,
-      payload: encodeReducerState(
-        reducer,
-        snapshot.reducerStates.get(reducer.name) ?? reducer.initial,
-      ),
-      updatedAtMs: snapshot.updatedAtMs,
-    })),
-  ];
-
   const writeReducerCheckpointSnapshot = Effect.fnUntraced(function* (
     snapshot: ReducerCheckpointSnapshot,
   ) {
-    const checkpoints = yield* Effect.sync(() => buildReducerCheckpointSnapshot(snapshot));
+    const checkpoints = yield* Effect.sync(() =>
+      buildReducerCheckpointSnapshot(reducerRegistry.reducers, snapshot),
+    );
     yield* store.saveReducerCheckpoints(checkpoints).pipe(
       Effect.catchCause((cause) =>
         Effect.logError("EDA reducer checkpoint snapshot skipped", {
@@ -3434,140 +3389,6 @@ const makeLiveSessionState = Effect.gen(function* () {
 
   return sessionApi;
 });
-
-const hydrateReducedStateCheckpoint = (
-  store: EDASessionStoreShape,
-  checkpoint: EDAReducerCheckpoint,
-): Effect.Effect<ReducedState, EDASessionStoreError> =>
-  Effect.gen(function* () {
-    const referencedEvents = yield* store.loadCommittedEventsBySeq(
-      reducedStateCheckpointEventSeqs(checkpoint.payload),
-    );
-    const state = yield* Effect.try({
-      try: () => decodeReducedStateCheckpoint(checkpoint.payload, referencedEvents),
-      catch: (error) =>
-        new EDASessionStoreError({
-          message: `hydrating framework reducer checkpoint: ${String(error)}`,
-        }),
-    });
-    if (state.lastSeq !== checkpoint.throughSeq) {
-      return yield* new EDASessionStoreError({
-        message: `hydrating framework reducer checkpoint: payload lastSeq ${state.lastSeq} does not match row throughSeq ${checkpoint.throughSeq}`,
-      });
-    }
-    return state;
-  });
-
-const hydrateSessionState = (
-  store: EDASessionStoreShape,
-  reducers: ReadonlyArray<EDAReducer>,
-): Effect.Effect<HydratedSessionState, EDASessionStoreError> =>
-  Effect.gen(function* () {
-    const frameworkCheckpoint = yield* store.loadReducerCheckpoint(
-      frameworkReducedStateReducerName,
-    );
-    let frameworkState =
-      frameworkCheckpoint === undefined ||
-      frameworkCheckpoint.schemaVersion !== frameworkReducedStateReducerSchemaVersion
-        ? initialReducedState
-        : yield* hydrateReducedStateCheckpoint(store, frameworkCheckpoint);
-    const frameworkCheckpointSeq =
-      frameworkCheckpoint === undefined ||
-      frameworkCheckpoint.schemaVersion !== frameworkReducedStateReducerSchemaVersion
-        ? SequenceNumber.make(0)
-        : frameworkCheckpoint.throughSeq;
-
-    const appEntries = yield* Effect.forEach(reducers, (reducer) =>
-      Effect.gen(function* () {
-        const checkpoint = yield* store.loadReducerCheckpoint(reducer.name);
-        if (checkpoint?.schemaVersion === reducerSchemaVersion(reducer)) {
-          return {
-            reducer,
-            state: decodeReducerState(reducer, checkpoint.payload),
-            throughSeq: checkpoint.throughSeq,
-          };
-        }
-        return { reducer, state: reducer.initial, throughSeq: SequenceNumber.make(0) };
-      }),
-    );
-    const appCheckpointSeq =
-      appEntries.length === 0
-        ? undefined
-        : appEntries.reduce(
-            (min, entry) => (entry.throughSeq < min ? entry.throughSeq : min),
-            appEntries[0]!.throughSeq,
-          );
-
-    // Reconstruct budgets strictly for runs still open at the framework checkpoint over the
-    // bounded range [oldestOpenRun.startedSeq, frameworkCheckpointSeq] (works whether rebased or not).
-    let budgets = emptyRunBudgets;
-    if (frameworkCheckpointSeq > 0) {
-      const openRuns = oldestOpenRunReplayAfterSeq(frameworkState);
-      if (openRuns !== undefined && openRuns.afterSeq < frameworkCheckpointSeq) {
-        yield* store.eventsAfter(openRuns.afterSeq).pipe(
-          Stream.takeWhile((entry) => entry.position.seq <= frameworkCheckpointSeq),
-          Stream.runForEachArray((page) =>
-            Effect.sync(() => {
-              budgets = foldRunBudgets(budgets, page, openRuns.openRunIds);
-            }),
-          ),
-        );
-      }
-    }
-
-    // Single shared streaming pass for BOTH framework state + budgets AND all app reducers,
-    // starting from the earliest uncheckpointed cursor so each SQLite page decodes at most once.
-    const minReplayAfterSeq =
-      appCheckpointSeq === undefined
-        ? frameworkCheckpointSeq
-        : SequenceNumber.make(Math.min(frameworkCheckpointSeq, appCheckpointSeq));
-    yield* store.eventsAfter(minReplayAfterSeq).pipe(
-      Stream.chunks,
-      Stream.runFold(
-        () => undefined,
-        (_, page) => {
-          const firstSeq = page[0]?.position.seq;
-          const lastSeq = page[page.length - 1]?.position.seq;
-          if (firstSeq === undefined || lastSeq === undefined) return undefined;
-          if (lastSeq > frameworkCheckpointSeq) {
-            const fwPage =
-              firstSeq > frameworkCheckpointSeq
-                ? page
-                : page.filter((entry) => entry.position.seq > frameworkCheckpointSeq);
-            if (fwPage.length > 0) {
-              frameworkState = foldFrameworkBatch(frameworkState, fwPage, {
-                skipCommandQueues: true,
-              }).state;
-              budgets = foldRunBudgets(budgets, fwPage);
-            }
-          }
-          for (const entry of appEntries) {
-            if (lastSeq <= entry.throughSeq) continue;
-            if (firstSeq > entry.throughSeq) {
-              for (const event of page) {
-                entry.state = entry.reducer.reduce(entry.state, event);
-              }
-            } else {
-              for (const event of page) {
-                if (event.position.seq > entry.throughSeq) {
-                  entry.state = entry.reducer.reduce(entry.state, event);
-                }
-              }
-            }
-          }
-          return undefined;
-        },
-      ),
-    );
-
-    return {
-      state: frameworkState,
-      budgets,
-      frameworkCheckpointSeq,
-      reducerStates: new Map(appEntries.map(({ reducer, state }) => [reducer.name, state])),
-      ...(appCheckpointSeq === undefined ? {} : { appCheckpointSeq }),
-    };
-  });
 
 const isEDACommand = (input: EDASubmittable): input is EDACommand => "_tag" in input;
 

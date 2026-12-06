@@ -63,7 +63,13 @@ export const decodeWebSocketAttachment = async (
     return {
       _tag: "Decoded",
       attachment: await Effect.runPromise(
-        Schema.decodeUnknownEffect(EDAAnyWebSocketAttachment)(input),
+        Schema.decodeUnknownEffect(EDAAnyWebSocketAttachment)(input).pipe(
+          Effect.tapError((error) =>
+            Effect.logWarning("EDA WebSocket attachment decode failed", {
+              issue: error.issue._tag,
+            }),
+          ),
+        ),
       ),
     };
   } catch {

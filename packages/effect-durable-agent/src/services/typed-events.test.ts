@@ -7,7 +7,12 @@ import * as Stream from "effect/Stream";
 import { EventId, SequenceNumber, SessionId } from "../types/core";
 import { DurableEventEnvelope, UnixEpochMillis } from "../types/events";
 import { durableEventEnvelope } from "../types/events/durable";
-import { EDASessionStore, registerAppEvents, selectCommittedEvent } from "./session-store";
+import {
+  EDASessionStore,
+  queryCommittedEvents,
+  registerAppEvents,
+  selectCommittedEvent,
+} from "./session-store";
 
 const sessionId = SessionId.make("018f6bd5-2f2a-7b1e-8f1a-1f2e3d4c5b6a");
 const appEvent = Schema.Struct({
@@ -239,4 +244,57 @@ it.effect("fully decodes refinements before commit and preserves idempotent reta
     const replay = yield* store.eventsAfter(SequenceNumber.make(0)).pipe(Stream.runCollect);
     assert.strictEqual(replay.length, 1);
   }).pipe(Effect.provide(EDASessionStore.InMemory(sessionId))),
+);
+
+it.effect(
+  "dispatches literal queries to the index with exclusive/inclusive bounds and descending order",
+  () =>
+    Effect.gen(function* () {
+      const underlying = yield* EDASessionStore;
+      const entries = [1, 2, 3, 4].map((n) => ({
+        event: appEvent.make({
+          namespace: "test.app",
+          type: "AppFact",
+          schemaVersion: 1,
+          durability: "durable",
+          eventId: EventId.make(`018f6bd5-2f2a-7b1e-8f1b-1f2e3d4c5b6${n}`),
+          sessionId,
+          createdAtMs: UnixEpochMillis.make(1),
+          payload: { count: n },
+        }),
+      }));
+      yield* underlying.append({ entries });
+      const store = registerAppEvents(
+        { ...underlying, eventsAfter: () => Stream.die("unindexed read") },
+        appEvent,
+      );
+      const bounds = {
+        afterSeq: SequenceNumber.make(1),
+        throughSeq: SequenceNumber.make(3),
+        limit: 1,
+        order: "desc" as const,
+      };
+      const found = yield* queryCommittedEvents(store, appEvent, bounds);
+      assert.deepStrictEqual(
+        found.map((f) => f.event.payload.count),
+        [3],
+      );
+      const keyed = yield* store.queryEventsByKey({
+        ...bounds,
+        family: "app",
+        entityKey: "test.app",
+      });
+      assert.deepStrictEqual(
+        keyed.map((f) => f.position.seq),
+        [3],
+      );
+    }).pipe(
+      Effect.provide(
+        EDASessionStore.InMemory(sessionId, {
+          eventKeyExtractors: [
+            (entry) => [{ family: "app", entityKey: durableEventEnvelope(entry.event).namespace }],
+          ],
+        }),
+      ),
+    ),
 );
