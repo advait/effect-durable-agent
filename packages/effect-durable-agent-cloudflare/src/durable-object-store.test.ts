@@ -2243,9 +2243,14 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
       if (query.includes("_eda_event_payload_chunks") && query.includes("SELECT")) {
         throw new Error("should not read payload chunks when indexing tool completion");
       }
+      if (query.includes("FROM _eda_event_keys WHERE family IN")) {
+        throw new Error("should not scan run/tool key families when indexing tool completion");
+      }
     };
+    const beforeStatements = sqlite.statements;
     await Effect.runPromise(store.append({ entries: [{ event: completion }] }));
     sqlite.faults = undefined;
+    expect(sqlite.statements - beforeStatements).toBeLessThanOrEqual(7);
 
     const byRun = await Effect.runPromise(
       store.queryEventsByKey({ family: "run", entityKey: runId }),
@@ -2255,6 +2260,84 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
     );
     expect(byRun.map((entry) => Number(entry.position.seq))).toEqual([1, 2]);
     expect(byTool.map((entry) => Number(entry.position.seq))).toEqual([1, 2]);
+  });
+
+  it("exhausts a Workerd-style page cursor without return() before querying payload chunks", async () => {
+    const sqlite = new SqliteDurableObjectStorage();
+    const writer = await Effect.runPromise(
+      DurableObjectSessionStore.make({ sessionId: SESSION_ID, storage: sqlite }),
+    );
+    await Effect.runPromise(
+      writer.append({
+        entries: [
+          { event: counterFact(EVENT_ID_A, "x".repeat(4_500_000)) },
+          { event: counterFact(EVENT_ID_B, "small") },
+        ],
+      }),
+    );
+
+    let openPageCursors = 0;
+    let openCursorsWhenChunkReadStarted: number | undefined;
+    const workerdStorage: DurableObjectSessionStorage = {
+      transactionSync: sqlite.transactionSync,
+      sql: {
+        exec: <Row = Record<string, unknown>>(
+          query: string,
+          ...bindings: ReadonlyArray<unknown>
+        ): DurableObjectSqlCursor<Row> => {
+          if (query.includes("FROM _eda_event_payload_chunks")) {
+            openCursorsWhenChunkReadStarted = openPageCursors;
+          }
+          if (!query.includes("WHERE e.seq > ?1 AND e.seq <= ?2")) {
+            return sqlite.sql.exec<Row>(query, ...bindings);
+          }
+          const rows = sqlite.sql.exec<Row>(query, ...bindings).toArray();
+          openPageCursors += 1;
+          let index = 0;
+          let closed = false;
+          // Mirror Cloudflare Workerd's SqlStorageCursor: `[Symbol.iterator]` has `next()` only, no `return()`.
+          const iterator: Iterator<Row> = {
+            next: () => {
+              if (index < rows.length) {
+                const value = rows[index]!;
+                index += 1;
+                return { done: false, value };
+              }
+              if (!closed) {
+                closed = true;
+                openPageCursors -= 1;
+              }
+              return { done: true, value: undefined };
+            },
+          };
+          return {
+            one: () => {
+              throw new Error("unexpected one()");
+            },
+            toArray: () => {
+              throw new Error("unexpected toArray()");
+            },
+            [Symbol.iterator]: () => iterator,
+          };
+        },
+      },
+    };
+    const reader = await Effect.runPromise(
+      DurableObjectSessionStore.make({ sessionId: SESSION_ID, storage: workerdStorage }),
+    );
+    const pages: number[][] = [];
+    await Effect.runPromise(
+      reader.eventsAfter(SequenceNumber.make(0)).pipe(
+        Stream.runForEachArray((chunk) =>
+          Effect.sync(() => {
+            pages.push(chunk.map((entry) => Number(entry.position.seq)));
+          }),
+        ),
+      ),
+    );
+    expect(pages).toEqual([[1], [2]]);
+    expect(openCursorsWhenChunkReadStarted).toBe(0);
+    expect(openPageCursors).toBe(0);
   });
 
   it("enforces the 4 MiB UTF-8 page byte budget lazily without materializing full 16-row pages", async () => {
@@ -2284,7 +2367,7 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
           query: string,
           ...bindings: ReadonlyArray<unknown>
         ): DurableObjectSqlCursor<Row> => {
-          if (!query.includes("WHERE e.seq > ? AND e.seq <= ?")) {
+          if (!query.includes("WHERE e.seq > ?1 AND e.seq <= ?2")) {
             return sqlite.sql.exec<Row>(query, ...bindings);
           }
           const rows = sqlite.sql.exec<Row>(query, ...bindings).toArray();
@@ -2592,9 +2675,10 @@ const makeFakeDurableObjectSql = () => {
         const [afterSeq, throughSeq, limit] = bindings;
         const numericAfterSeq = Number(afterSeq);
         const numericThroughSeq = normalized.includes("SEQ <= ?") ? Number(throughSeq) : undefined;
-        const numericLimit = normalized.includes("LIMIT ?")
-          ? Number(numericThroughSeq === undefined ? throughSeq : limit)
-          : undefined;
+        const numericLimit =
+          normalized.includes("LIMIT ?") || normalized.includes("ELSE ?3")
+            ? Number(numericThroughSeq === undefined ? throughSeq : limit)
+            : undefined;
         const selected = rows
           .filter(
             (row) =>

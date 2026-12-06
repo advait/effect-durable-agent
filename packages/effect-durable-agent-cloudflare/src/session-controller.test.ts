@@ -1715,9 +1715,10 @@ class FakeDurableObjectStorage implements EDASessionDurableObjectStorage {
       const [afterSeq, throughSeq, limit] = bindings;
       const numericAfterSeq = Number(afterSeq);
       const numericThroughSeq = normalized.includes("SEQ <= ?") ? Number(throughSeq) : undefined;
-      const numericLimit = normalized.includes("LIMIT ?")
-        ? Number(numericThroughSeq === undefined ? throughSeq : limit)
-        : undefined;
+      const numericLimit =
+        normalized.includes("LIMIT ?") || normalized.includes("ELSE ?3")
+          ? Number(numericThroughSeq === undefined ? throughSeq : limit)
+          : undefined;
       return cursor<Row>(
         this.rows
           .filter(
