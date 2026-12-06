@@ -169,7 +169,7 @@ export interface EDALeaseGrantInput {
 /** Result returned by `grantLease` after atomic CAS revalidation inside `withAppendGate`. */
 export type EDALeaseGrantResult =
   | { readonly _tag: "Accepted" }
-  | { readonly _tag: "Rejected"; readonly reason: "stale" | "cancelled" };
+  | { readonly _tag: "Rejected"; readonly reason: "stale" | "cancelled" | "expired" };
 
 /** Payload sent to `EDALeaseMiddleware.release` on CAS abort, stale unblock, or run termination. */
 export interface EDALeaseReleaseInput {

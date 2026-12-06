@@ -1729,45 +1729,25 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
           yield* reconcileSchedulingWakeup();
           return undefined;
         }
-        if (awaiting.work._tag === "Recovery") {
-          if (runGrantability(current, awaiting.work)._tag !== "Grantable") {
-            yield* reconcileSchedulingWakeup();
-            return undefined;
-          }
-          const nextRequestId = yield* allocateLeaseRequestId(current);
-          yield* appendDurableBatch([
-            yield* events.runLeaseCancelled({
-              commandId: awaiting.commandId,
-              requestId: awaiting.requestId,
-              reason: "lease-acquire-retry",
-            }),
-            yield* events.runLeaseAwaited({
-              commandId: awaiting.commandId,
-              requestId: nextRequestId,
-              work: awaiting.work,
-              reason: "recovery",
-            }),
-          ]);
+        if (runGrantability(current, awaiting.work)._tag !== "Grantable") {
           yield* reconcileSchedulingWakeup();
-          const latest = yield* currentReduced();
-          const predecessor = latest.runs.get(awaiting.work.interruptedRunId);
-          const fallbackSelection = predecessor?.modelSelection ??
-            latest.modelSelection ??
-            lastStartInput?.modelSelection ?? { provider: "unknown", modelId: "unknown" };
-          yield* reconcileAwaitingLeaseWithinControl({
-            ...(lastStartInput === undefined ? {} : lastStartInput),
-            modelSelection: normalizeModelSelection(fallbackSelection),
-          });
-          return "retried-recovery" as const;
+          return undefined;
         }
-        const cancelled = yield* events.runLeaseCancelled({
-          commandId: awaiting.commandId,
-          requestId: awaiting.requestId,
-          reason: "lease-acquire-retry",
-        });
-        yield* appendDurable(cancelled);
         yield* reconcileSchedulingWakeup();
-        return "retried-command" as const;
+        const predecessor =
+          awaiting.work._tag === "Recovery"
+            ? current.runs.get(awaiting.work.interruptedRunId)
+            : undefined;
+        const fallbackSelection = predecessor?.modelSelection ??
+          current.modelSelection ??
+          lastStartInput?.modelSelection ?? { provider: "unknown", modelId: "unknown" };
+        yield* reconcileAwaitingLeaseWithinControl({
+          ...(lastStartInput === undefined ? {} : lastStartInput),
+          modelSelection: normalizeModelSelection(fallbackSelection),
+        });
+        return awaiting.work._tag === "Recovery"
+          ? ("retried-recovery" as const)
+          : ("retried-command" as const);
       }),
     );
     if (leaseRetryOutcome !== undefined) {
@@ -2598,14 +2578,19 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
                     return false;
                   }
                   yield* Ref.set(acquiringLease, undefined);
-                  const awaited = yield* events.runLeaseAwaited({
-                    commandId: acquiring.commandId,
-                    requestId: acquiring.requestId,
-                    work: acquiring.work,
-                    reason: "lease-acquire-retry",
-                    details: { message: error.message },
-                  });
-                  yield* commitDurableEntriesWithinGate([{ event: awaited }]);
+                  if (
+                    current.awaitingLease?.requestId !== acquiring.requestId ||
+                    current.awaitingLease.reason !== "lease-acquire-retry"
+                  ) {
+                    const awaited = yield* events.runLeaseAwaited({
+                      commandId: acquiring.commandId,
+                      requestId: acquiring.requestId,
+                      work: acquiring.work,
+                      reason: "lease-acquire-retry",
+                      details: { message: error.message },
+                    });
+                    yield* commitDurableEntriesWithinGate([{ event: awaited }]);
+                  }
                   return true;
                 }),
               );
@@ -2879,6 +2864,16 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
             );
             if (alreadyActive) {
               return { _tag: "Accepted" as const, releaseReason: undefined };
+            }
+            if (
+              grant.expiresAtMs !== undefined &&
+              (yield* Clock.currentTimeMillis) >= grant.expiresAtMs
+            ) {
+              return {
+                _tag: "Rejected" as const,
+                reason: "expired" as const,
+                releaseReason: "expired-grant",
+              };
             }
             const acquiring = yield* Ref.get(acquiringLease);
             const matchedAwaiting =
@@ -3674,21 +3669,58 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
 
     let createdRecoveryAwaitingLease = false;
     if (plan.continuation !== undefined && leaseMiddleware !== undefined) {
-      const recoveryRequestId = yield* allocateLeaseRequestId(reduced);
-      recoveryEvents.push(
-        yield* events.runLeaseAwaited({
-          commandId: plan.continuation.command.commandId,
-          requestId: recoveryRequestId,
-          work: {
-            _tag: "Recovery",
-            commandId: plan.continuation.command.commandId,
-            interruptedRunId: plan.continuation.run.runId,
-            inputMessageIds: plan.continuation.inputMessageIds,
-          },
-          reason: "recovery",
-        }),
-      );
-      createdRecoveryAwaitingLease = true;
+      let effectiveSkippedDecision: Exclude<EDARunStartDecision, { _tag: "StartRun" }> | undefined;
+      const owner = plan.continuation.command.commandId;
+      const ownerCommand = plan.continuation.command.command;
+      if (startHooks.length > 0 && ownerCommand !== undefined) {
+        const preflightRunId = yield* ids.makeRunId();
+        const modelSelection = normalizeModelSelection(
+          plan.continuation.run.modelSelection ?? reduced.modelSelection ?? input.modelSelection,
+        );
+        const decision = runStartPolicy({
+          commandId: owner,
+          command: ownerCommand,
+          runId: preflightRunId,
+          modelSelection,
+          inputMessageIds: plan.continuation.inputMessageIds,
+        });
+        if (decision._tag !== "StartRun") {
+          effectiveSkippedDecision = decision;
+        } else {
+          const admitted = yield* admitPolicyEvents("wrapRunStart", decision.events);
+          if (Result.isFailure(admitted)) {
+            effectiveSkippedDecision = {
+              _tag: "CancelCommand",
+              reason: `Policy middleware rejected app event: ${admitted.failure}`,
+            };
+          }
+        }
+      }
+      if (effectiveSkippedDecision !== undefined) {
+        recoveryEvents.push(
+          ...(yield* skippedRunEvents(
+            effectiveSkippedDecision,
+            owner,
+            plan.continuation.inputMessageIds,
+          )),
+        );
+      } else {
+        const recoveryRequestId = yield* allocateLeaseRequestId(reduced);
+        recoveryEvents.push(
+          yield* events.runLeaseAwaited({
+            commandId: owner,
+            requestId: recoveryRequestId,
+            work: {
+              _tag: "Recovery",
+              commandId: owner,
+              interruptedRunId: plan.continuation.run.runId,
+              inputMessageIds: plan.continuation.inputMessageIds,
+            },
+            reason: "recovery",
+          }),
+        );
+        createdRecoveryAwaitingLease = true;
+      }
     }
 
     const resolution =
