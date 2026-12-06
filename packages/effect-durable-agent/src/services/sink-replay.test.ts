@@ -1,5 +1,6 @@
 import { assert, makeMethods } from "@effect/vitest";
 import { describe, it } from "vite-plus/test";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -876,6 +877,32 @@ describe("paged sink startup replay", () => {
             );
           }).pipe(Effect.provide(harness([haltedSink]))),
         );
+      }),
+  );
+  makeMethods(it).effect(
+    "fails loudly when a projected sink declares an unregistered reducer slice",
+    () =>
+      Effect.gen(function* () {
+        const badSink: EDASink = EDASink.make({
+          name: "bad-slice-sink",
+          slices: ["does.not.exist"],
+          durable: {
+            process: () => Effect.void,
+          },
+        });
+        const exit = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const registry = yield* EDASinkRegistry;
+            yield* registry.startSinkRunners({
+              initialProjection: projectionAt(132),
+              scope: yield* Effect.scope,
+              appendDurableBatch: unexpected,
+              publishEphemeral: unexpected,
+            });
+          }).pipe(Effect.provide(harness([badSink]))),
+        ).pipe(Effect.exit);
+        assert.ok(Exit.isFailure(exit));
+        assert.ok(Cause.pretty(exit.cause).includes("does.not.exist"));
       }),
   );
 });

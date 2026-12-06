@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tool from "effect/ai/Tool";
@@ -198,13 +199,24 @@ export function makeEDAToolRegistryFromDefinitions<R = never>(
   const registry = makeToolRegistry(
     Effect.runSync(toolkit.pipe(Effect.provideContext(args[0]?.context ?? Context.empty()))),
   );
-  // Inference commits the wire representation. Toolkit.handle decodes it at execution,
-  // including after eviction when only the durable ToolCallCreated params are available.
-  const wire = new Map(
-    definitions.map((def) => [def.name, Schema.toEncoded(def.tool.parametersSchema)]),
+  // Validate against the full semantic schema (including decoded refinements) while preserving
+  // the wire-encoded params on ToolCallCreated so Toolkit.handle can decode them at execution
+  // and after eviction.
+  const wireValidators = new Map(
+    definitions.map((def) => [def.name, makeWireValidatingParamsSchema(def.tool.parametersSchema)]),
   );
-  return { ...registry, getParamsSchema: (name) => Effect.succeed(wire.get(name)) };
+  return { ...registry, getParamsSchema: (name) => Effect.succeed(wireValidators.get(name)) };
 }
+
+const makeWireValidatingParamsSchema = (schema: ToolParamsSchema): ToolParamsSchema => {
+  const decode = Schema.decodeUnknownResult(schema as Schema.Decoder<unknown>);
+  return Schema.Unknown.check(
+    Schema.makeFilter((value) => {
+      const result = decode(value);
+      return Result.isSuccess(result) ? undefined : result.failure.message;
+    }),
+  );
+};
 
 const makeToolRegistry = (toolkit: EDAModelToolkit | undefined): EDAToolRegistryShape => ({
   getParamsSchema: (toolName) => Effect.succeed(toolkit?.tools[toolName]?.parametersSchema),

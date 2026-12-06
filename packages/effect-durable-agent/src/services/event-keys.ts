@@ -18,6 +18,7 @@ const commandTypes = new Set([
   "CommandCancelled",
   "CommandFailed",
 ]);
+export const commandLifecycleEventTypes = [...commandTypes, "RunStarted"] as const;
 const runTypes = new Set([
   "RunStarted",
   "RunCompleted",
@@ -26,6 +27,9 @@ const runTypes = new Set([
   "TurnStarted",
   "TurnCompleted",
   "TurnFailed",
+  "TurnStopped",
+  "TurnAttemptStarted",
+  "TurnAttemptCompleted",
   "InferenceStarted",
   "InferenceCompleted",
   "InferenceFailed",
@@ -42,7 +46,28 @@ export const frameworkKeyEventTypes = [
   ...toolTypes,
   ...requestTypes,
   "ToolCallCreated",
+  "ToolCallRejected",
 ];
+
+const reservedFrameworkFamilies = new Set(["command", "run", "tool", "toolCall", "request"]);
+
+/** True when `family` is owned by EDA internals and cannot be emitted by app key extractors. */
+export const isReservedFrameworkKeyFamily = (family: string): boolean =>
+  reservedFrameworkFamilies.has(family) || family.startsWith("_eda.");
+
+/** Reject app key extractor entries that attempt to write into framework-owned key families. */
+export const validateAppEventKeys = (
+  keys: ReadonlyArray<EDAEventKey>,
+): ReadonlyArray<EDAEventKey> => {
+  for (const key of keys) {
+    if (isReservedFrameworkKeyFamily(key.family)) {
+      throw new Error(
+        `App event key extractor cannot use reserved framework key family "${key.family}"`,
+      );
+    }
+  }
+  return keys;
+};
 
 const field = (object: unknown, key: string): unknown =>
   typeof object === "object" && object !== null ? Reflect.get(object, key) : undefined;
@@ -74,8 +99,10 @@ export const frameworkEventKeys = (
     if (type === "RunStarted" && Array.isArray(ids)) for (const id of ids) add("command", id);
   } else if (requestTypes.has(type)) {
     add("request", field(payload, "requestId"));
-  } else if (type === "ToolCallCreated") {
-    add(toolCreationFamily, field(payload, "toolCallId"));
+  } else if (type === "ToolCallCreated" || type === "ToolCallRejected") {
+    if (type === "ToolCallCreated") add(toolCreationFamily, field(payload, "toolCallId"));
+    add("run", field(payload, "runId"));
+    add("tool", field(payload, "toolName") ?? field(field(payload, "promptPart"), "name"));
   } else if (toolTypes.has(type)) {
     let name = field(payload, "toolName") ?? field(field(payload, "promptPart"), "name");
     let run = field(payload, "runId");

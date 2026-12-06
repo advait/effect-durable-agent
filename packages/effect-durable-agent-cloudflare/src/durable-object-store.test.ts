@@ -1012,7 +1012,7 @@ describe("EDASessionStore", () => {
             ["tool", "noop"],
           ] as const) {
             const entries = yield* store.queryEventsByKey({ family, entityKey });
-            expect(entries.map((entry) => entry.position.seq)).toEqual([66, 67]);
+            expect(entries.map((entry) => entry.position.seq)).toEqual([1, 66, 67]);
           }
         }),
       );
@@ -2059,6 +2059,55 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
       loggedIds: [EVENT_ID_C],
     });
   });
+  it("keeps 1_000_000-byte facts inline, chunks 1_000_001-byte facts with surrogate/BOM preservation, and rejects reserved app key families", async () => {
+    const sqlite = new SqliteDurableObjectStorage();
+    const store = await Effect.runPromise(
+      DurableObjectSessionStore.make({ sessionId: SESSION_ID, storage: sqlite }),
+    );
+    // Exact 1_000_000-byte payload stays inline (0 chunk rows); 1_000_001 bytes chunks cleanly.
+    const wrapperBytes = Buffer.byteLength(JSON.stringify({ amount: 1, note: "" }), "utf8");
+    const exactInline = "a".repeat(1_000_000 - wrapperBytes);
+    const exactOver = `${"a".repeat(1_000_000 - wrapperBytes - 2)}😀\uFEFFz`;
+    await Effect.runPromise(
+      store.append({
+        entries: [
+          { event: counterFact(EVENT_ID_A, exactInline) },
+          { event: counterFact(EVENT_ID_B, exactOver) },
+        ],
+      }),
+    );
+    const chunkRowsInline = sqlite.sql
+      .exec<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM _eda_event_payload_chunks WHERE seq = 1",
+      )
+      .one().count;
+    const chunkRowsOver = sqlite.sql
+      .exec<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM _eda_event_payload_chunks WHERE seq = 2",
+      )
+      .one().count;
+    expect(chunkRowsInline).toBe(0);
+    expect(chunkRowsOver).toBeGreaterThanOrEqual(2);
+    const replayed = await Effect.runPromise(collect(store));
+    expect((replayed[0]?.event.payload as { note?: string } | undefined)?.note).toBe(exactInline);
+    expect((replayed[1]?.event.payload as { note?: string } | undefined)?.note).toBe(exactOver);
+
+    // App event key extractors cannot write to reserved framework families.
+    const badStore = await Effect.runPromise(
+      DurableObjectSessionStore.make({
+        sessionId: SESSION_ID,
+        storage: sqlite,
+        eventKeyExtractors: [() => [{ family: "command", entityKey: "spoofed" }]],
+      }),
+    );
+    const exit = await Effect.runPromise(
+      Effect.exit(badStore.append({ entries: [{ event: counterFact(EVENT_ID_C, "hi") }] })),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "").toContain(
+      'reserved framework key family "command"',
+    );
+  });
 });
 
 // Claude Opus 5.5's review (adversary/fr1-fr5-interrogate@b2c303a,
@@ -2221,7 +2270,7 @@ const makeFakeDurableObjectSql = () => {
       if (
         normalized.startsWith("SELECT SEQ, TYPE, CASE WHEN") ||
         normalized.startsWith("INSERT OR IGNORE INTO _EDA_EVENT_KEYS") ||
-        normalized.startsWith("SELECT E.SEQ, E.FACT_JSON FROM _EDA_EVENT_KEYS")
+        normalized.includes("FROM _EDA_EVENT_KEYS")
       )
         return cursor<Row>([]);
 
