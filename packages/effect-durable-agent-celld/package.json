@@ -1,6 +1,6 @@
 {
   "name": "effect-durable-agent-celld",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "celld host for effect-durable-agent.",
   "keywords": [
     "agents",

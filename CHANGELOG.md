@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.0
+
+Minor release. Production resilience and error-recovery hardening (structured unknown error unwrapping, retryable OpenAI generic SSE server errors, deferred/recoverable malformed and unknown tool calls, and `ModelResolver.normalizeSelection` canonicalization), plus the Everystate-proven async run-capacity lease middleware (`EDALeaseMiddleware`) with first-class `AwaitingLease` state (framework checkpoint schema v9 -> v10, transcript envelope format 1 -> 2, transcript semantic revision 2 -> 3). `RunScheduler` remains 100% backward-compatible, SQLite schema remains v6, and the WebSocket protocol remains compatible.
+
+- **Feature (core + cloudflare):** Added opt-in async run-capacity `EDALeaseMiddleware` (`acquire`, `release`, `cancelWaiter`), `EDALeaseError`, monotonic `LeaseRequestId` and `LeaseToken` schemas, durable `RunLeaseAwaited` / `RunLeaseCancelled` events, optional `leaseToken` / `leaseRequestId` on `RunStarted`, and `grantLease` on `SessionState`, `EDARuntime`, `EDASessionRuntime`, and `EDASessionController`.
+  - Uncontended fast-path `Granted` runs commit zero `RunScheduling*` / `RunLeaseAwaited` events and zero scheduling wakeup alarms, recording `leaseToken` on `RunStarted` and releasing immediately on all terminal run paths.
+  - Contended `Wait` commits `RunLeaseAwaited`, separates `AwaitingLease` cleanly from `CommandQueues.queuedCommands` and `CommandQueues.pendingQueue`, projects first-class `AwaitingLease` state in `TranscriptUserState`, and lets Durable Objects hibernate cleanly with zero polling alarms while waiting for `grantLease`.
+  - `acquire()` runs asynchronously outside `controlGate` with atomic CAS revalidation on grant, idempotent duplicate `grantLease` acceptance, race tolerance when `grantLease` arrives before `Wait`, immediate `StopTurn` / `CancelPendingMessage` / `interrupt` execution while `Acquiring` or `AwaitingLease`, monotonic `requestId` re-acquisition on restart without burning `consecutiveRecoveries`, and jittered retry + one-shot wakeup recovery on transient `EDALeaseError`.
+  - `EDASessionRuntime` Watchdog treats `snapshot.awaitingLease !== undefined` as non-active so waiting sessions are never recycled as stuck runs.
+- **Change (core):** Bumped `frameworkReducedStateReducerSchemaVersion` from `9` to `10` (adding `awaitingLease`, `lastLeaseRequestId`, and `RunRecord` lease fields), `transcriptRecordEnvelopeFormat` from `1` to `2`, and `transcriptSemanticRevision` from `2` to `3` (adding `AwaitingLease` to `TranscriptUserState`).
+- **Feature (core + cloudflare):** Added optional `ModelResolver.normalizeSelection` hook wired through `SessionState`, `InferenceRunner`, `CompactionRunner`, and `makeEDADurableObjectMultiProviderModelResolverLayer` so host resolvers can canonicalize stale persisted model selections before starting runs, recovery, inference, or compaction.
+- **Fix (core):** Hardened inference resilience and tool-call error recovery:
+  - `failurePayloadFromUnknown` now unwraps structured/nested non-`Error` objects (`error.error`, `code`, `message`/`reason`/`error`/`description`/`_tag`/`type`) and stringifies non-empty primitives instead of collapsing them to `"Unknown error"`.
+  - `classifyProviderFailure` classifies OpenAI generic SSE `type === "error"` objects with missing/null `code` and transient server-error wording as retryable `ServerError` (preserving strict pre-first-output retry gating).
+  - `InferenceRunner` and `model-call` pass `toolCallValidation: "deferred"`, include sorted available tool names in `UnknownTool` rejection feedback, normalize non-object rejected `tool-call` params to `{}` in `responseContext` for Anthropic/Gemini replay compatibility, and recover mid-stream `ToolParameterValidationError` drafts into paired rejected tool calls so models can self-correct on the next turn.
+  - Refined `maxToolRejectionCorrections` in `run-continuation-policy` and `runBudgets` to allow up to `2` consecutive rejection-only turns (resetting on valid tool execution) and a run-wide cap of `5` rejection-only turns.
+
 ## 0.8.0
 
 Minor release. Bounded startup recovery loops (`maxConsecutiveRecoveries` with `"run.recovery_exhausted"` terminal failure and unconsumed input/steer cleanup), superseded `run.interrupted` attempt pruning in `ReducedState` (framework checkpoint schema v8 -> v9), and Cloudflare Durable Object SQLite Migration 6 for transparent `> 1 MB` reducer checkpoint chunking (`_eda_reducer_checkpoint_chunks`). WebSocket protocol remains compatible.
