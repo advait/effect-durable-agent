@@ -77,7 +77,15 @@ const markLast = <M extends Prompt.Message>(messages: ReadonlyArray<M>): Readonl
     index === messages.length - 1
       ? {
           ...message,
-          options: { ...message.options, [EDA_PROMPT_OPTIONS_KEY]: { cacheBreakpoint: true } },
+          options: {
+            ...message.options,
+            [EDA_PROMPT_OPTIONS_KEY]: {
+              ...(isHintRecord(message.options[EDA_PROMPT_OPTIONS_KEY])
+                ? message.options[EDA_PROMPT_OPTIONS_KEY]
+                : {}),
+              cacheBreakpoint: true,
+            },
+          },
         }
       : message,
   );

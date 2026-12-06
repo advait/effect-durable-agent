@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as AiError from "effect/ai/AiError";
+import * as Prompt from "effect/ai/Prompt";
 import * as Response from "effect/ai/Response";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "vite-plus/test";
@@ -81,6 +82,114 @@ const usage = () =>
   });
 
 describe("InferenceRunner", () => {
+  it("applies middleware transforms in order, wrapping the resulting provider stream", async () => {
+    const seen: unknown[] = [];
+    const layer = makeEdaTestLayer({
+      sessionId: SessionId.make(SESSION_ID),
+      toolSchemas: new Map([["noop", EmptyParams]]),
+      parts: Stream.make(
+        Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+      ),
+      onStreamText: (request) => seen.push(request),
+      inferenceMiddleware: [
+        {
+          beforeInference: (ctx) =>
+            Effect.sync(() => {
+              expect(ctx.sessionId).toBe(SESSION_ID);
+              expect(ctx.state.inferences.has(inferenceInput.inferenceId)).toBe(true);
+              return {
+                prompt: "transformed",
+                toolChoice: { mode: "required", oneOf: ["noop"] },
+                wrapStream: (stream) =>
+                  stream.pipe(
+                    Stream.tap(() =>
+                      Effect.sync(() => {
+                        seen.push("outer");
+                      }),
+                    ),
+                  ),
+              };
+            }),
+        },
+        {
+          beforeInference: (ctx) =>
+            Effect.sync(() => {
+              expect(ctx.prompt).toEqual(Prompt.make("transformed"));
+              expect(ctx.toolkit?.tools.noop).toBeDefined();
+              return {
+                toolkit: undefined,
+                wrapStream: (stream) =>
+                  stream.pipe(
+                    Stream.tap(() =>
+                      Effect.sync(() => {
+                        seen.push("inner");
+                      }),
+                    ),
+                  ),
+              };
+            }),
+        },
+      ],
+    });
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* (yield* InferenceRunner).runInference({
+          ...inferenceInput,
+          prompt: "before",
+          eventSink: yield* SessionState,
+        });
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(result.terminal._tag).toBe("InferenceRunFinished");
+    expect(seen).toEqual([
+      {
+        index: 0,
+        prompt: Prompt.make("transformed"),
+        toolNames: [],
+        toolChoice: { mode: "required", oneOf: ["noop"] },
+      },
+      "inner",
+      "outer",
+    ]);
+  });
+
+  it("records a typed middleware failure before attempting the provider", async () => {
+    let calls = 0;
+    const layer = makeEdaTestLayer({
+      sessionId: SessionId.make(SESSION_ID),
+      parts: Stream.empty,
+      onStreamText: () => {
+        calls++;
+      },
+      inferenceMiddleware: [
+        {
+          beforeInference: () =>
+            Effect.fail(
+              AiError.make({
+                module: "test",
+                method: "beforeInference",
+                reason: new AiError.RateLimitError({ retryAfter: Duration.seconds(1) }),
+              }),
+            ),
+        },
+      ],
+    });
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* (yield* InferenceRunner).runInference({
+          ...inferenceInput,
+          prompt: "before",
+          eventSink: yield* SessionState,
+        });
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(calls).toBe(0);
+    expect(result.terminal).toMatchObject({
+      _tag: "InferenceRunFailed",
+      committed: [{ event: { type: "InferenceFailed" } }],
+    });
+  });
+
   it("passes registered tools to the provider while retaining EDA execution ownership", async () => {
     const stream = Stream.make(
       Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),

@@ -19,6 +19,7 @@ export interface StoredSinkCheckpoint {
 
 /** Durable checkpoint persistence port for at-least-once sink runners. */
 export interface SinkCheckpointStoreShape {
+  readonly sinkCheckpointDomain?: object;
   /** Read the latest committed cursor and sink-owned payload. */
   readonly load: (
     sinkName: EDASinkName,

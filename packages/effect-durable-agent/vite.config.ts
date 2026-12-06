@@ -24,6 +24,8 @@ const publicEntries = {
   "services/keep-alive": "src/services/keep-alive.ts",
   "services/prompt-projector": "src/services/prompt-projector.ts",
   "services/reducer-registry": "src/services/reducer-registry.ts",
+  "services/middleware": "src/services/middleware.ts",
+  "services/session-atoms": "src/services/session-atoms.ts",
   "services/runtime": "src/services/runtime.ts",
   "services/runtime-layer": "src/services/runtime-layer.ts",
   "services/session-query": "src/services/session-query.ts",

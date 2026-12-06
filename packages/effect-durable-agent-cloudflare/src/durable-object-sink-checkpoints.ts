@@ -56,6 +56,7 @@ const makeDurableObjectSinkCheckpointStore = (
     yield* DurableObjectSinkCheckpointStore.migrate(storage);
     const { sql } = storage;
     return {
+      sinkCheckpointDomain: storage,
       load: (sinkName: EDASinkName) =>
         Effect.try({
           try: () => {
@@ -94,23 +95,32 @@ const makeDurableObjectSinkCheckpointStore = (
       commit: (sinkName: EDASinkName, afterSeq: SequenceNumber, payload: unknown | undefined) =>
         Effect.try({
           try: () => {
-            sql.exec(
-              `
+            writeSinkCursor(sql, sinkName, afterSeq, payload);
+          },
+          catch: (error) => sinkCheckpointError("committing sink checkpoint", error),
+        }),
+    } satisfies SinkCheckpointStoreShape;
+  });
+
+export const writeSinkCursor = (
+  sql: DurableObjectSessionStorage["sql"],
+  sinkName: EDASinkName,
+  afterSeq: SequenceNumber,
+  payload: unknown,
+): void => {
+  sql.exec(
+    `
                 INSERT INTO _eda_sink_cursors (sink_name, after_seq, payload_json)
                 VALUES (?, ?, ?)
                 ON CONFLICT(sink_name) DO UPDATE SET
                   after_seq = excluded.after_seq,
                   payload_json = excluded.payload_json
               `,
-              sinkName,
-              afterSeq,
-              JSON.stringify(payload ?? { updatedAtMs: Date.now() }),
-            );
-          },
-          catch: (error) => sinkCheckpointError("committing sink checkpoint", error),
-        }),
-    } satisfies SinkCheckpointStoreShape;
-  });
+    sinkName,
+    afterSeq,
+    JSON.stringify(payload ?? { updatedAtMs: Date.now() }),
+  );
+};
 
 const sinkCheckpointError = (operation: string, cause: unknown) =>
   new EDASessionStoreError({

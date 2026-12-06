@@ -82,6 +82,10 @@ export class DurableObjectKeepAlive {
     return this.activeLeases;
   }
 
+  get hasPendingWork(): boolean {
+    return this.activeLeases > 0 || this.runSchedulingPending;
+  }
+
   /** Durable delivery work survives the release of every in-memory active lease. */
   setRunSchedulingPending(pending: boolean): Promise<void> {
     this.runSchedulingPending = pending;

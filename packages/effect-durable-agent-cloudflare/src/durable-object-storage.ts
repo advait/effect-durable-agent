@@ -47,3 +47,153 @@ export interface DurableObjectSessionStoreOptions {
    */
   readonly transcript?: DurableObjectTranscriptOptions;
 }
+
+/** Format tag for EDA SQLite snapshots exported by `exportDurableObjectSqliteSnapshot`. */
+export const durableObjectSqliteSnapshotFormat = "eda-sqlite-snapshot/v1";
+
+type SnapshotBlobValue = { readonly $blob: string } | { readonly bytes: ReadonlyArray<number> };
+type SnapshotValue = null | number | string | SnapshotBlobValue;
+type SnapshotRow = Readonly<Record<string, SnapshotValue>>;
+interface SchemaObject {
+  readonly type: "table" | "index";
+  readonly name: string;
+  readonly sql: string;
+}
+export interface DurableObjectSqliteSnapshot {
+  readonly format: typeof durableObjectSqliteSnapshotFormat;
+  readonly schemaVersion: number;
+  readonly capturedAtMs: number;
+  readonly tables: ReadonlyArray<string>;
+  readonly ddl: ReadonlyArray<SchemaObject>;
+  readonly rowsByTable: Readonly<Record<string, ReadonlyArray<SnapshotRow>>>;
+  readonly totalRows: number;
+  readonly approxBytes: number;
+}
+const quoteIdentifier = (name: string) => '"' + name.replaceAll('"', '""') + '"';
+
+const bytesToBase64 = (bytes: Uint8Array): string => {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+};
+
+const base64ToBytes = (encoded: string): Uint8Array => {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+};
+
+/** Capture a read-only, ordered export of the EDA tables without building a runtime. */
+export const exportDurableObjectSqliteSnapshot = (
+  storage: Pick<DurableObjectSessionStorage, "sql">,
+  options: { readonly now?: () => number } = {},
+): DurableObjectSqliteSnapshot => {
+  const { sql } = storage;
+  const ddl = sql
+    .exec<SchemaObject>(`SELECT type, name, sql FROM sqlite_master
+    WHERE type IN ('index','table') AND tbl_name GLOB '_eda_*' AND sql IS NOT NULL
+    ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name`)
+    .toArray();
+  const tables = ddl.filter((obj) => obj.type === "table").map((obj) => obj.name);
+  const rowsByTable: Record<string, SnapshotRow[]> = {};
+  let totalRows = 0;
+  for (const table of tables) {
+    const primaryKey = sql
+      .exec<{ name: string }>(
+        "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk",
+        table,
+      )
+      .toArray()
+      .map(({ name }) => quoteIdentifier(name));
+    const order = primaryKey.length === 0 ? "rowid" : primaryKey.join(",");
+    const rows = sql
+      .exec<Record<string, null | number | string | ArrayBuffer | Uint8Array>>(
+        `SELECT * FROM ${quoteIdentifier(table)} ORDER BY ${order}`,
+      )
+      .toArray();
+    rowsByTable[table] = rows.map((row) =>
+      Object.fromEntries(
+        Object.entries(row).map(([column, value]) => [
+          column,
+          value instanceof ArrayBuffer
+            ? { $blob: bytesToBase64(new Uint8Array(value)) }
+            : ArrayBuffer.isView(value)
+              ? {
+                  $blob: bytesToBase64(
+                    new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+                  ),
+                }
+              : value,
+        ]),
+      ),
+    );
+    totalRows += rows.length;
+  }
+  const schemaVersion = tables.includes("_eda_schema_migrations")
+    ? sql
+        .exec<{ version: number }>(
+          "SELECT COALESCE(MAX(id), 0) AS version FROM _eda_schema_migrations",
+        )
+        .one().version
+    : 0;
+  const data = {
+    format: durableObjectSqliteSnapshotFormat as typeof durableObjectSqliteSnapshotFormat,
+    schemaVersion,
+    tables,
+    ddl,
+    rowsByTable,
+    capturedAtMs: (options.now ?? Date.now)(),
+    totalRows,
+  };
+  return { ...data, approxBytes: new TextEncoder().encode(JSON.stringify(data)).byteLength };
+};
+
+/** Restore a trusted offline export to a fresh database (or drop `_eda_*` first when `replace: true`) in one transaction. */
+export const restoreDurableObjectSqliteSnapshot = (
+  storage: DurableObjectSessionStorage,
+  snapshot: DurableObjectSqliteSnapshot,
+  options: { readonly replace?: boolean } = {},
+): void =>
+  storage.transactionSync(() => {
+    const { sql } = storage;
+    const existing = sql
+      .exec<{ readonly name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '_eda_*'",
+      )
+      .toArray();
+    if (existing.length > 0) {
+      if (options.replace !== true) {
+        throw new Error("Snapshot restore requires an empty EDA database");
+      }
+      for (const table of existing) {
+        sql.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(table.name)}`);
+      }
+    }
+    for (const item of snapshot.ddl) if (item.type === "table") sql.exec(item.sql);
+    for (const table of snapshot.tables) {
+      for (const row of snapshot.rowsByTable[table] ?? []) {
+        const columns = Object.keys(row);
+        if (columns.length === 0) continue;
+        sql.exec(
+          `INSERT INTO ${quoteIdentifier(table)} (${columns.map(quoteIdentifier).join(",")}) VALUES (${columns.map(() => "?").join(",")})`,
+          ...columns.map((column) => {
+            const value = row[column];
+            if (value !== null && typeof value === "object") {
+              return "$blob" in value
+                ? base64ToBytes(value.$blob).buffer
+                : Uint8Array.from(value.bytes).buffer;
+            }
+            return value;
+          }),
+        );
+      }
+    }
+    for (const item of snapshot.ddl) if (item.type === "index") sql.exec(item.sql);
+  });

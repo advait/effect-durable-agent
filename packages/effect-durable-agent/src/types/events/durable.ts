@@ -1011,13 +1011,18 @@ export const interpretLegacyAttemptForReduction = (
       payload: { ...event.payload, inferenceId: event.payload.attemptId },
     };
   }
-  if (Schema.is(AssistantMessageCommittedEvent)(event) || Schema.is(ToolCallCreatedEvent)(event)) {
-    return event;
-  }
-  if (isLegacyAssistant(event)) {
+  // Current events are already decoded at the store boundary. Only ambiguous legacy
+  // payloads with both IDs need schema precedence; unrelated events need no decode.
+  if (
+    isLegacyAssistant(event) &&
+    !("inferenceId" in event.payload && Schema.is(AssistantMessageCommittedEvent)(event))
+  ) {
     return { ...event, payload: { ...event.payload, inferenceId: event.payload.attemptId } };
   }
-  if (isLegacyToolCall(event)) {
+  if (
+    isLegacyToolCall(event) &&
+    !("inferenceId" in event.payload && Schema.is(ToolCallCreatedEvent)(event))
+  ) {
     return { ...event, payload: { ...event.payload, inferenceId: event.payload.attemptId } };
   }
   return event;

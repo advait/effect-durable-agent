@@ -782,25 +782,43 @@ const decodeTokenConsumptionState = (
   value: TokenConsumptionState | undefined,
 ): TokenConsumptionState => value ?? emptyTokenConsumptionState;
 
-/** Fold newly committed durable events into the canonical replay state. */
+/** Fold newly committed durable events into the v8-compatible replay state. */
 export const foldReducedState = (
   state: ReducedState,
   committed: ReadonlyArray<CommittedDurableEvent>,
-): ReducedState => {
+): ReducedState => foldFrameworkBatch(state, committed).state;
+
+/** @internal Fold one batch with copy-on-write maps and selective queue-dirty tracking. */
+export const foldFrameworkBatch = (
+  state: ReducedState,
+  committed: ReadonlyArray<CommittedDurableEvent>,
+  options?: { readonly skipCommandQueues?: boolean },
+): { readonly state: ReducedState; readonly queuesDirty: boolean } => {
+  if (committed.length === 0) {
+    return { state, queuesDirty: false };
+  }
   let lastSeq = state.lastSeq;
   let runSchedulingRequest = state.runSchedulingRequest;
   let modelSelection = state.modelSelection;
-  const commands = new Map(state.commands);
-  const runs = new Map(state.runs);
-  const recoveryContinuations = new Map(state.recoveryContinuations);
-  const turns = new Map(state.turns);
-  const inferences = new Map(state.inferences);
-  const toolCalls = new Map(state.toolCalls);
-  const messages = new Map(state.messages);
-  const stopRequests = new Map(state.stopRequests);
-  const compactions = new Map(state.compactions);
+  const commands = new BatchMap(state.commands);
+  const runs = new BatchMap(state.runs);
+  const recoveryContinuations = new BatchMap(state.recoveryContinuations);
+  const turns = new BatchMap(state.turns);
+  const inferences = new BatchMap(state.inferences);
+  const toolCalls = new BatchMap(state.toolCalls);
+  const messages = new BatchMap(state.messages);
+  const stopRequests = new BatchMap(state.stopRequests);
+  const compactions = new BatchMap(state.compactions);
   let context = state.context;
   let tokenConsumption = state.tokenConsumption;
+  let queueMessagesDirty = false;
+  const setNonQueueMessage = (messageId: MessageId, record: MessageRecord) => {
+    const existing = messages.get(messageId);
+    if (existing?._tag === "User" || existing?._tag === "Steering") {
+      queueMessagesDirty = true;
+    }
+    messages.set(messageId, record);
+  };
 
   for (const entry of committed) {
     lastSeq = entry.position.seq;
@@ -928,6 +946,7 @@ export const foldReducedState = (
           const message = messages.get(messageId);
           if (message?._tag === "Steering" || message?._tag === "User") {
             messages.set(messageId, { ...message, consumedSeq: seq, consumedTurnId: turnId });
+            queueMessagesDirty = true;
           }
         }
         break;
@@ -1086,7 +1105,7 @@ export const foldReducedState = (
       }
       case systemMessageCommittedEventType: {
         const { messageId, content } = event.payload;
-        messages.set(messageId, {
+        setNonQueueMessage(messageId, {
           _tag: "System",
           messageId,
           content,
@@ -1101,7 +1120,7 @@ export const foldReducedState = (
         // same content under a new message id at run start. That commit replaces the submission,
         // which would otherwise stay pending forever. A current runtime commits a user message
         // only for a command with no submission, so this matches only those logs.
-        for (const [submittedId, submitted] of messages) {
+        for (const [submittedId, submitted] of messages.value) {
           if (
             submitted._tag === "User" &&
             submitted.commandId === commandId &&
@@ -1120,6 +1139,7 @@ export const foldReducedState = (
           ...(Number.isFinite(eventCreatedAtMs) ? { createdAtMs: eventCreatedAtMs } : {}),
           seq,
         });
+        queueMessagesDirty = true;
         break;
       }
       case userMessageSubmittedEventType: {
@@ -1134,6 +1154,7 @@ export const foldReducedState = (
           ...(Number.isFinite(eventCreatedAtMs) ? { createdAtMs: eventCreatedAtMs } : {}),
           seq,
         });
+        queueMessagesDirty = true;
         break;
       }
       case userMessagePromotedEventType: {
@@ -1153,6 +1174,7 @@ export const foldReducedState = (
             ...(message._tag === "User" ? { disposition: "steer" as const } : {}),
             promotedSeq: seq,
           });
+          queueMessagesDirty = true;
         }
         break;
       }
@@ -1166,6 +1188,7 @@ export const foldReducedState = (
             cancelledByCommandId: commandId,
             cancellationReason: reason,
           });
+          queueMessagesDirty = true;
         }
         break;
       }
@@ -1189,6 +1212,7 @@ export const foldReducedState = (
               pausedSeq: seq,
               pausedByCommandId: interruptionCommandId,
             });
+            queueMessagesDirty = true;
           }
         }
         break;
@@ -1204,6 +1228,7 @@ export const foldReducedState = (
           ...(Number.isFinite(eventCreatedAtMs) ? { createdAtMs: eventCreatedAtMs } : {}),
           seq,
         });
+        queueMessagesDirty = true;
         break;
       }
       case steeringMessageCancelledEventType: {
@@ -1211,12 +1236,13 @@ export const foldReducedState = (
         const message = messages.get(messageId);
         if (message?._tag === "Steering") {
           messages.set(messageId, { ...message, cancelledSeq: seq, cancellationReason: reason });
+          queueMessagesDirty = true;
         }
         break;
       }
       case assistantMessageCommittedEventType: {
         const { messageId, runId, turnId, inferenceId, promptParts } = event.payload;
-        messages.set(messageId, {
+        setNonQueueMessage(messageId, {
           _tag: "Assistant",
           messageId,
           runId,
@@ -1231,7 +1257,7 @@ export const foldReducedState = (
       }
       case assistantMessageImportedEventType: {
         const { messageId, runId, turnId, inferenceId, promptParts } = event.payload;
-        messages.set(messageId, {
+        setNonQueueMessage(messageId, {
           _tag: "Assistant",
           messageId,
           runId,
@@ -1247,7 +1273,7 @@ export const foldReducedState = (
       }
       case assistantPartialCommittedEventType: {
         const { messageId, runId, turnId, inferenceId, promptParts, reason } = event.payload;
-        messages.set(messageId, {
+        setNonQueueMessage(messageId, {
           _tag: "AssistantPartial",
           messageId,
           runId,
@@ -1333,21 +1359,25 @@ export const foldReducedState = (
           rebasedSeq: seq,
           contextVersion,
         }));
-        pruneForContextRebase(
-          {
-            commands,
-            runs,
-            recoveryContinuations,
-            turns,
-            inferences,
-            toolCalls,
-            messages,
-            stopRequests,
-            compactions,
-          },
-          retainedFromContextSeq,
-          summaryId,
-        );
+        if (
+          pruneForContextRebase(
+            {
+              commands,
+              runs,
+              recoveryContinuations,
+              turns,
+              inferences,
+              toolCalls,
+              messages,
+              stopRequests,
+              compactions,
+            },
+            retainedFromContextSeq,
+            summaryId,
+          )
+        ) {
+          queueMessagesDirty = true;
+        }
         context = {
           version: contextVersion,
           currentSummaryId: summaryId,
@@ -1413,39 +1443,68 @@ export const foldReducedState = (
     }
   }
 
-  return {
+  const queuesDirty =
+    commands.value !== state.commands || runs.value !== state.runs || queueMessagesDirty;
+  const commandQueues =
+    options?.skipCommandQueues || !queuesDirty
+      ? state.commandQueues
+      : deriveCommandQueues({
+          commands: commands.value,
+          runs: runs.value,
+          messages: messages.value,
+        });
+  const next: ReducedState = {
     lastSeq,
     ...(runSchedulingRequest === undefined ? {} : { runSchedulingRequest }),
     ...(modelSelection === undefined ? {} : { modelSelection }),
-    commands,
-    runs,
-    recoveryContinuations,
-    turns,
-    inferences,
-    toolCalls,
-    messages,
-    stopRequests,
-    compactions,
+    commands: commands.value,
+    runs: runs.value,
+    recoveryContinuations: recoveryContinuations.value,
+    turns: turns.value,
+    inferences: inferences.value,
+    toolCalls: toolCalls.value,
+    messages: messages.value,
+    stopRequests: stopRequests.value,
+    compactions: compactions.value,
     context,
     tokenConsumption,
-    commandQueues: deriveCommandQueues({ commands, runs, messages }),
+    commandQueues,
   };
+  return { state: next, queuesDirty };
 };
 
 /** Fold committed events from genesis into a fresh `ReducedState`. */
 export const reduceCommittedEvents = (committed: ReadonlyArray<CommittedDurableEvent>) =>
   foldReducedState(initialReducedState, committed);
 
+/** A fold owns its first write and shares every untouched input map. */
+class BatchMap<K, V> {
+  protected copy?: Map<K, V>;
+  constructor(private readonly source: ReadonlyMap<K, V>) {}
+  get value() {
+    return this.copy ?? this.source;
+  }
+  get(key: K) {
+    return this.value.get(key);
+  }
+  set(key: K, value: V) {
+    (this.copy ??= new Map(this.source)).set(key, value);
+  }
+  delete(key: K) {
+    (this.copy ??= new Map(this.source)).delete(key);
+  }
+}
+
 interface MutableReplayMaps {
-  readonly commands: Map<CommandId, CommandRecord>;
-  readonly runs: Map<RunId, RunRecord>;
-  readonly recoveryContinuations: Map<RunId, RecoveryContinuationRecord>;
-  readonly turns: Map<TurnId, TurnRecord>;
-  readonly inferences: Map<InferenceId, InferenceRecord>;
-  readonly toolCalls: Map<ToolCallId, ToolCallRecord>;
-  readonly messages: Map<MessageId, MessageRecord>;
-  readonly stopRequests: Map<CommandId, StopRequestRecord>;
-  readonly compactions: Map<CompactionId, CompactionRecord>;
+  readonly commands: BatchMap<CommandId, CommandRecord>;
+  readonly runs: BatchMap<RunId, RunRecord>;
+  readonly recoveryContinuations: BatchMap<RunId, RecoveryContinuationRecord>;
+  readonly turns: BatchMap<TurnId, TurnRecord>;
+  readonly inferences: BatchMap<InferenceId, InferenceRecord>;
+  readonly toolCalls: BatchMap<ToolCallId, ToolCallRecord>;
+  readonly messages: BatchMap<MessageId, MessageRecord>;
+  readonly stopRequests: BatchMap<CommandId, StopRequestRecord>;
+  readonly compactions: BatchMap<CompactionId, CompactionRecord>;
 }
 
 /** Drop runtime state made model-invisible by a context rebase; storage remains append-only. */
@@ -1453,61 +1512,66 @@ const pruneForContextRebase = (
   maps: MutableReplayMaps,
   retainedFromContextSeq: SequenceNumber,
   currentSummaryId: SummaryId,
-): void => {
-  for (const [messageId, message] of maps.messages) {
+): boolean => {
+  let prunedQueueMessage = false;
+  for (const [messageId, message] of maps.messages.value) {
     if (message._tag !== "System" && messagePruneSeq(message) < retainedFromContextSeq) {
+      if (message._tag === "User" || message._tag === "Steering") {
+        prunedQueueMessage = true;
+      }
       maps.messages.delete(messageId);
     }
   }
 
-  for (const [toolCallId, tool] of maps.toolCalls) {
+  for (const [toolCallId, tool] of maps.toolCalls.value) {
     const terminalSeq = tool.terminal?.seq;
     if (terminalSeq !== undefined && terminalSeq < retainedFromContextSeq) {
       maps.toolCalls.delete(toolCallId);
     }
   }
 
-  for (const [inferenceId, inference] of maps.inferences) {
+  for (const [inferenceId, inference] of maps.inferences.value) {
     if (inference.terminal !== undefined && inference.terminal.seq < retainedFromContextSeq) {
       maps.inferences.delete(inferenceId);
     }
   }
 
-  for (const [turnId, turn] of maps.turns) {
+  for (const [turnId, turn] of maps.turns.value) {
     if (turn.terminal !== undefined && turn.terminal.seq < retainedFromContextSeq) {
       maps.turns.delete(turnId);
     }
   }
 
-  for (const [runId, run] of maps.runs) {
+  for (const [runId, run] of maps.runs.value) {
     if (run.terminal !== undefined && run.terminal.seq < retainedFromContextSeq) {
       maps.runs.delete(runId);
     }
   }
 
-  for (const replacementRunId of maps.recoveryContinuations.keys()) {
-    if (!maps.runs.has(replacementRunId)) {
+  for (const replacementRunId of maps.recoveryContinuations.value.keys()) {
+    if (!maps.runs.value.has(replacementRunId)) {
       maps.recoveryContinuations.delete(replacementRunId);
     }
   }
 
-  for (const [commandId, command] of maps.commands) {
+  for (const [commandId, command] of maps.commands.value) {
     if (command.terminal !== undefined && command.terminal.seq < retainedFromContextSeq) {
       maps.commands.delete(commandId);
     }
   }
 
-  for (const [commandId, request] of maps.stopRequests) {
+  for (const [commandId, request] of maps.stopRequests.value) {
     if (request.appliedSeq !== undefined && request.appliedSeq < retainedFromContextSeq) {
       maps.stopRequests.delete(commandId);
     }
   }
 
-  for (const [compactionId, compaction] of maps.compactions) {
+  for (const [compactionId, compaction] of maps.compactions.value) {
     if (compaction.terminal !== undefined && compaction.summaryId !== currentSummaryId) {
       maps.compactions.delete(compactionId);
     }
   }
+  return prunedQueueMessage;
 };
 
 /**
@@ -1677,11 +1741,11 @@ const terminalTiming = (
     : { durationMs: Math.max(0, terminalAtMs - record.startedAtMs) }),
 });
 
-const upsert = <K, V>(map: Map<K, V>, key: K, fallback: V, update: (record: V) => V) => {
+const upsert = <K, V>(map: BatchMap<K, V>, key: K, fallback: V, update: (record: V) => V) => {
   map.set(key, update(map.get(key) ?? fallback));
 };
 
-const updateExisting = <K, V>(map: Map<K, V>, key: K, update: (record: V) => V) => {
+const updateExisting = <K, V>(map: BatchMap<K, V>, key: K, update: (record: V) => V) => {
   const record = map.get(key);
   if (record !== undefined) {
     map.set(key, update(record));

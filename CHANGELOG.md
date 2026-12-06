@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0
+
+Minor release. Zero-migration reactive state-slice store over `effect/reactivity`, composable policy and inference middleware, warm-runtime Watchdog recycling, typed sink halt and single-transaction staged commits, backpressured reconnect replay, and read-only Durable Object SQLite snapshot export/restore. No SQLite schema migration (remains v4) or checkpoint version bump (remains v8).
+
+- **Feature (core):** `sessionAtoms` and `runtime.registry` expose read-only `effect/reactivity` `Atom` handles (`modelContext`, `activeLifecycle`, `runBudgets`, `tokenConsumption`, `reducerStates`, `commandQueues`, `pendingSteers`, `reducedState`) updated atomically inside `Atom.batch` within `SessionState`'s append gate. `runBudgets` tracks per-run tool-call and rejection-correction budgets across `ContextRebased` boundaries (with `toolCallId` deduplication and bounded v8 checkpoint reconstruction for open runs).
+- **Performance (core):** `foldFrameworkBatch` uses lazy copy-on-write maps (`BatchMap`) and selective queue-dirty tracking (avoiding `commandQueues` recomputation when non-queue events fold) with non-enumerable symbol memoization instead of a module-global `WeakMap`. `hydrateSessionState` unifies framework and all application reducers into a single streaming pass over `eventsAfter`, and lagging projected sinks at the same cursor share a single genesis reconstruction pass.
+- **Feature (core):** Added composable `EDAPolicyMiddleware` (`wrapDispatch`, `wrapRunStart`, `wrapTurnContinuation`) and `EDAInferenceMiddleware` (`beforeInference`, `wrapStream`), accepted on `makeEDARuntimeLayer` and `EDASessionRuntimeOptions`. `EDAInferenceContext.prompt` is normalized to `Prompt.Prompt`, explicit `{ toolkit: undefined }` / `{ toolChoice: undefined }` deltas clear those fields, and inadmissible policy events are rejected cleanly with typed logging rather than crashing the control loop.
+- **Feature (core):** `EDASink.process` now returns `Effect<EDASinkAck | void, EDASinkStageError>` (`E = never` for non-stage errors), with `EDASink.ack()` and `EDASink.halt(reason)` for explicit permanent halt without `Effect.never` workarounds. Halted or failed sink runners close a per-runner child scope so `ctx.forkScoped` work cannot outlive a halted sink.
+- **Feature (core):** Added `EDACurrentToolExecutionContext` service providing `sessionId`, `runId`, `turnId`, `inferenceId`, and `toolCallId` inside tool handlers.
+- **Feature (cloudflare):** `EDASessionRuntime` adds warm-runtime Watchdog recycling (`watchdog?: EDASessionWatchdogOptions` with `maxConsecutiveNoProgress`, `minRecycleIntervalMs`, `now`, `onRecycle`), `runtime.watchdog` status inspection, and `runtime.invalidateRuntime()`. Staged sink events, sink checkpoint state, and cursor updates commit in a single DO SQLite transaction via `appendWithCheckpoint`.
+- **Feature (cloudflare):** `exportDurableObjectSqliteSnapshot(storage)` and `restoreDurableObjectSqliteSnapshot(storage, snapshot, { replace? })` (`format: "eda-sqlite-snapshot/v1"`) provide read-only export (selecting `_eda_*` objects only with deterministic `pragma_table_info` primary-key ordering and base64 `{ $blob }` encoding) and offline restore for verification.
+- **Fix (core):**
+  - `EDASessionQuery.eventsAfter` merges paginated historical reads lazily with live deduplication (`positionedEventKey`), preventing unbounded reconnect RAM spikes on slow subscribers.
+  - `contextProjectionPrompt` respects `retainedFromContextSeq` instead of dropping messages solely by `seq < summary.seq`.
+  - `EDAPromptProjector` emits structured warning telemetry when legacy tool-call arguments fail decoding rather than silently dropping them.
+  - `SessionState` preserves `CompletedTurn` handling when `wrapDispatch` returns `DeferDispatch` so completed turns are never stranded.
+
 ## 0.5.2
 
 Patch fix. No schema, checkpoint, protocol or public API change.

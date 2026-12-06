@@ -1,3 +1,4 @@
+import type { EDAMiddlewareOptions } from "effect-durable-agent";
 import type { EDAAppEvents } from "effect-durable-agent/services/session-store";
 import type { RunScheduler } from "effect-durable-agent/services/run-scheduler";
 import { RunSchedulingWakeup } from "effect-durable-agent/services/run-scheduling-wakeup";
@@ -40,7 +41,7 @@ export type EDASessionDurableObjectStorage = DurableObjectSessionStorage &
   DurableObjectAlarmStorage;
 
 /** Host adapters and application policy needed to build one session runtime. */
-export interface EDADurableObjectRuntimeLayerOptions {
+export interface EDADurableObjectRuntimeLayerOptions extends EDAMiddlewareOptions {
   readonly appEvents?: EDAAppEvents;
   readonly config: EDARuntimeConfig;
   /** Deciders this session runs; the `decide` RPC and `EDARuntime.decide` share the registry. */
@@ -69,6 +70,8 @@ export interface EDADurableObjectRuntimeLayerOptions {
 export const makeEDADurableObjectRuntimeLayer = ({
   appEvents,
   config,
+  policyMiddleware,
+  inferenceMiddleware,
   deciders,
   idGeneratorLayer,
   compactionExecutorLayer,
@@ -92,6 +95,8 @@ export const makeEDADurableObjectRuntimeLayer = ({
   return makeEDARuntimeLayer({
     appEvents,
     config,
+    policyMiddleware,
+    inferenceMiddleware,
     deciders,
     idGeneratorLayer,
     compactionExecutorLayer,

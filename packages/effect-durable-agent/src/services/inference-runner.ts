@@ -1,3 +1,10 @@
+import {
+  Middleware,
+  type EDAInferenceContext,
+  type EDAInferenceStream,
+  type EDAInferenceTransform,
+} from "./middleware";
+import * as Result from "effect/Result";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -55,7 +62,7 @@ import { EventFactory } from "./event-factory";
 import { IdGenerator } from "./id-generator";
 import { failurePayloadFromCause, failurePayloadFromUnknown } from "./started-boundary-guard";
 import { EDAToolRegistry } from "./tool-registry";
-import type { ToolParamsSchema } from "./tool-registry";
+import type { EDAModelToolkit, ToolParamsSchema } from "./tool-registry";
 import type { SessionEventSink } from "./session-event-sink";
 import { annotateEdaSpan, committedBatchAttributes, usageAttributes } from "./tracing";
 
@@ -173,6 +180,7 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
   const events = yield* EventFactory;
   const models = yield* ModelResolver;
   const toolRegistry = yield* EDAToolRegistry;
+  const middleware = (yield* Middleware).inferenceMiddleware ?? [];
 
   const recordPart = (
     eventSink: SessionEventSink,
@@ -542,21 +550,84 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
       const body = (started: CommittedDurableEvent) =>
         Effect.gen(function* () {
           const toolkit = yield* toolRegistry.getModelToolkit();
-          const prompt = models.preparePrompt?.(input.modelSelection, Prompt.make(input.prompt));
+          const preparedPrompt =
+            models.preparePrompt?.(input.modelSelection, Prompt.make(input.prompt)) ??
+            Prompt.make(input.prompt);
+          let request: {
+            prompt: Prompt.Prompt;
+            toolkit: EDAModelToolkit | undefined;
+            toolChoice: EDAInferenceContext["toolChoice"];
+          } = {
+            prompt: preparedPrompt,
+            toolkit,
+            toolChoice: undefined,
+          };
+          const wrappers: NonNullable<EDAInferenceTransform["wrapStream"]>[] = [];
+          if (middleware.length > 0) {
+            const registry = input.eventSink.registry;
+            if (registry === undefined)
+              return yield* Effect.die(
+                new Error("Inference middleware requires a live session registry"),
+              );
+            const snapshot = yield* input.eventSink.snapshotData();
+            for (const hook of middleware) {
+              const transform = yield* Effect.result(
+                hook.beforeInference({
+                  ...inferenceIdentity,
+                  sessionId: started.event.sessionId,
+                  modelSelection: input.modelSelection,
+                  state: snapshot.reduced,
+                  reducerStates: snapshot.reducerStates,
+                  registry,
+                  prompt: request.prompt,
+                  toolkit: request.toolkit,
+                  toolChoice: request.toolChoice,
+                }),
+              );
+              if (Result.isFailure(transform)) {
+                const failure = classifyProviderFailure(transform.failure);
+                yield* Ref.set(failureClassRef, failure._tag);
+                const failed = yield* recordClassifiedFailure(
+                  input.eventSink,
+                  initialState,
+                  failure,
+                  0,
+                );
+                return {
+                  started,
+                  value: InferenceRunResult.make({
+                    started,
+                    partsRecorded: failed.partsRecorded,
+                    terminal: yield* requireTerminal(failed.terminal),
+                  }),
+                };
+              }
+              const delta = transform.success;
+              if (delta.prompt !== undefined) request.prompt = Prompt.make(delta.prompt);
+              if ("toolkit" in delta) request.toolkit = delta.toolkit;
+              if ("toolChoice" in delta) request.toolChoice = delta.toolChoice;
+              if (delta.wrapStream !== undefined) wrappers.push(delta.wrapStream);
+            }
+          }
           const runAttempt = Effect.gen(function* () {
             const attempt = yield* Ref.updateAndGet(attemptsRef, (count) => count + 1);
             yield* Ref.set(stateRef, initialState);
             const hasOutputRef = yield* Ref.make(false);
-            const providerStream = (
+            const source = (
               languageModel.streamText({
-                prompt: prompt ?? input.prompt,
+                prompt: request.prompt,
+                ...(request.toolChoice === undefined ? {} : { toolChoice: request.toolChoice }),
                 disableToolCallResolution: true,
-                ...(toolkit === undefined ? {} : { toolkit }),
+                ...(request.toolkit === undefined ? {} : { toolkit: request.toolkit }),
               } as never) as Stream.Stream<
                 Response.StreamPart<Record<string, never>>,
                 AiError.AiError
               >
             ).pipe(Stream.map((part) => part as InferenceRunnerStreamPart));
+            const providerStream = wrappers.reduceRight<EDAInferenceStream>(
+              (stream, wrap) => wrap(stream),
+              source,
+            );
             // Start the per-chunk idle timer only after the first part opens the stream so HTTP
             // response acquisition and transport retries (e.g. a 125 s Cloudflare 524) are never
             // cut short by the post-open idle budget.

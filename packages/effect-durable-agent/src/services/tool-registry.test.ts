@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { CommittedDurableEvent } from "./session-store";
 import {
   EDAToolRegistry,
+  EDACurrentToolExecutionContext,
   makeEDAToolkit,
   type EDAModelToolkit,
   type EDAToolExecutionContext,
@@ -43,8 +44,12 @@ const LookupTool = Tool.make("lookup", {
 describe("EDAToolRegistry", () => {
   it("uses an Effect Toolkit as the provider-visible and executable tool source", async () => {
     const toolkit = Effect.runSync(
-      makeEDAToolkit([LookupTool], {
-        lookup: (params) => Effect.succeed({ echoed: params.query }),
+      makeEDAToolkit([LookupTool.addDependency(EDACurrentToolExecutionContext)], {
+        lookup: (params) =>
+          Effect.map(EDACurrentToolExecutionContext, (ctx) => ({
+            echoed: params.query,
+            call: ctx.toolCallId,
+          })),
       }),
     );
     const program = Effect.gen(function* () {
@@ -67,7 +72,7 @@ describe("EDAToolRegistry", () => {
       description: "Look up project facts.",
     });
     expect(paramsSchema).toBe(LookupParams);
-    expect(result).toEqual({ echoed: "docs" });
+    expect(result).toEqual({ echoed: "docs", call: TOOL_CALL_ID });
   });
 
   it("fails when a handler stream completes without a final result", async () => {

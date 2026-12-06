@@ -58,20 +58,22 @@ type AssistantPromptInfo = {
   readonly toolCallOrderByProviderPartId: ReadonlyMap<string, number>;
 };
 
+type TranscriptOrder = readonly [sequence: number, group: number, index: number];
+
 type PromptTranscriptItem =
   | {
       readonly _tag: "Message";
-      readonly order: number;
+      readonly order: TranscriptOrder;
       readonly message: PromptContextMessage;
     }
   | {
       readonly _tag: "Summary";
-      readonly order: number;
+      readonly order: TranscriptOrder;
       readonly message: Prompt.UserMessage;
     }
   | {
       readonly _tag: "ToolResult";
-      readonly order: number;
+      readonly order: TranscriptOrder;
       readonly part: Prompt.ToolResultPart;
     };
 
@@ -150,7 +152,7 @@ const promptTranscriptItems = (
   );
   const messageItems = messages.map((message) => ({
     _tag: "Message" as const,
-    order: promptContextMessageSeq(message),
+    order: [promptContextMessageSeq(message), 0, 0] as const,
     message,
   }));
   const summaryItem =
@@ -159,7 +161,7 @@ const promptTranscriptItems = (
       : [
           {
             _tag: "Summary" as const,
-            order: Number.MIN_SAFE_INTEGER,
+            order: [Number.MIN_SAFE_INTEGER, 0, 0] as const,
             message: context.currentSummary.promptMessage,
           },
         ];
@@ -167,7 +169,10 @@ const promptTranscriptItems = (
     toolPromptItems(tool, assistantInfoByInference),
   );
   return [...messageItems, ...summaryItem, ...toolItems].sort(
-    (left, right) => left.order - right.order,
+    (left, right) =>
+      left.order[0] - right.order[0] ||
+      left.order[1] - right.order[1] ||
+      left.order[2] - right.order[2],
   );
 };
 
@@ -223,10 +228,14 @@ const assistantToolCallParts = (
     part.type === "tool-call" ? [{ part, index }] : [],
   );
 
-const syntheticToolResultOrder = (assistant: AssistantPromptInfo, providerPartId: string): number =>
-  assistant.order +
-  0.1 +
-  (assistant.toolCallOrderByProviderPartId.get(providerPartId) ?? 0) * 0.001;
+const syntheticToolResultOrder = (
+  assistant: AssistantPromptInfo,
+  providerPartId: string,
+): TranscriptOrder => [
+  assistant.order,
+  1,
+  assistant.toolCallOrderByProviderPartId.get(providerPartId) ?? 0,
+];
 
 const validateToolCallPairing = (messages: ReadonlyArray<Prompt.Message>): void => {
   const pending = new Set<string>();

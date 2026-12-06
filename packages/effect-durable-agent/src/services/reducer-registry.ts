@@ -173,14 +173,17 @@ function makeReducerRegistry(reducers: ReadonlyArray<EDAReducer>): EDAReducerReg
       if (events.length === 0 || reducers.length === 0) {
         return state;
       }
-      const next = new Map(state);
+      let next: Map<string, unknown> | undefined;
       for (const event of events) {
         for (const reducer of reducers) {
-          const current = next.get(reducer.name) ?? reducer.initial;
-          next.set(reducer.name, reducer.reduce(current, event));
+          const states = next ?? state;
+          const prior = states.get(reducer.name);
+          const value = reducer.reduce(prior ?? reducer.initial, event);
+          if (!Object.is(prior, value) || !states.has(reducer.name))
+            (next ??= new Map(state)).set(reducer.name, value);
         }
       }
-      return next;
+      return next ?? state;
     },
   };
 }

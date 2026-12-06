@@ -1,3 +1,5 @@
+import { writeSinkCursor } from "./durable-object-sink-checkpoints";
+import type { SinkCursorCommit } from "effect-durable-agent/services/session-store";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -398,7 +400,7 @@ const makeDurableObjectSessionStore = (
    * entry. A projection failure freezes only the failing version and never fails the append;
    * its alert is published only after the transaction commits.
    */
-  const append = (batch: DurableAppendBatch) =>
+  const append = (batch: DurableAppendBatch, checkpoint?: SinkCursorCommit) =>
     Effect.try({
       try: () => {
         const effects = emptyTranscriptEffects();
@@ -415,6 +417,8 @@ const makeDurableObjectSessionStore = (
               effects,
             );
           }
+          if (checkpoint !== undefined)
+            writeSinkCursor(sql, checkpoint.sinkName, checkpoint.afterSeq, checkpoint.payload);
           return entries;
         });
         publishTranscriptEffects(transcript?.observer, effects);
@@ -424,8 +428,13 @@ const makeDurableObjectSessionStore = (
     }).pipe(Effect.tap((committed) => annotateEdaSpan(committedBatchAttributes(committed))));
 
   return {
+    sinkCheckpointDomain: storage,
     append,
     eventsAfter: (afterSeq) => makeCommittedEventStream(sql, sessionId, afterSeq),
+    frameworkEventsThrough: (throughSeq, types) =>
+      types.length === 0
+        ? Stream.empty
+        : makeCommittedEventStream(sql, sessionId, SequenceNumber.make(0), throughSeq, types),
     loadCommittedEventsBySeq: (seqs) =>
       Effect.try({
         try: () =>
@@ -509,10 +518,12 @@ const makeCommittedEventStream = (
   sql: DurableObjectSqlStorage,
   sessionId: SessionId,
   afterSeq: SequenceNumber,
+  throughSeq?: SequenceNumber,
+  frameworkTypes?: ReadonlyArray<string>,
 ): Stream.Stream<CommittedDurableEvent, EDASessionStoreError> =>
   Stream.fromPull(
     Effect.sync(() => {
-      let cursor: DurableObjectEventPageCursor = { afterSeq, throughSeq: undefined };
+      let cursor: DurableObjectEventPageCursor = { afterSeq, throughSeq };
       let done = false;
       return Effect.gen(function* () {
         if (done) {
@@ -521,7 +532,7 @@ const makeCommittedEventStream = (
         // DO SQLite is synchronous; yield between bounded pages so eager consumers do not
         // monopolize the isolate with one long replay/decode loop.
         yield* Effect.yieldNow;
-        const page = yield* readCommittedEventPage(sql, sessionId, cursor);
+        const page = yield* readCommittedEventPage(sql, sessionId, cursor, frameworkTypes);
         if (page.events.length === 0) {
           done = true;
           return yield* Cause.done();
@@ -540,6 +551,7 @@ const readCommittedEventPage = (
   sql: DurableObjectSqlStorage,
   sessionId: SessionId,
   cursor: DurableObjectEventPageCursor,
+  frameworkTypes?: ReadonlyArray<string>,
 ): Effect.Effect<
   {
     readonly events: ReadonlyArray<CommittedDurableEvent>;
@@ -560,11 +572,13 @@ const readCommittedEventPage = (
             SELECT ${eventLogColumns}
             FROM _eda_event_log
             WHERE seq > ? AND seq <= ?
+              ${frameworkTypes === undefined ? "" : `AND namespace = ? AND type IN (${frameworkTypes.map(() => "?").join(",")})`}
             ORDER BY seq ASC
             LIMIT ?
           `,
           cursor.afterSeq,
           throughSeq,
+          ...(frameworkTypes === undefined ? [] : [effectDurableAgentNamespace, ...frameworkTypes]),
           durableObjectEventReadPageRows,
         )
         .toArray()

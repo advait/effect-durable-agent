@@ -772,3 +772,15 @@ export const encodeEdaRpcCommittedDurableEvent = (
 });
 /** Encode query snapshots without asserting that encoded command values are decoded classes. */
 export const encodeEdaRpcSessionSnapshot = Schema.encodeSync(edaSessionRpc.snapshot.output);
+
+export {
+  durableObjectSqliteSnapshotFormat,
+  exportDurableObjectSqliteSnapshot,
+  restoreDurableObjectSqliteSnapshot,
+  type DurableObjectSqliteSnapshot,
+} from "./durable-object-storage";
+export type {
+  EDASessionWatchdogOptions,
+  EDAWatchdogRecycleEvent,
+  EDAWatchdogStatus,
+} from "./runtime/session-runtime";
