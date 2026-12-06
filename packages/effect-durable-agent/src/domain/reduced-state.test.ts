@@ -1404,7 +1404,7 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
     expect(afterProgress.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBeUndefined();
   });
 
-  it("prunes bare attempts beyond the 32-run retention window while preserving referenced runs", () => {
+  it("prunes bare attempts beyond the 32-run and 256-seq retention windows while preserving referenced runs", () => {
     const runBarePruned = RunId.make(uuid(0xf200));
     const turnBarePruned = TurnId.make(uuid(0xf210));
     const infBarePruned = InferenceId.make(uuid(0xf220));
@@ -1421,6 +1421,10 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
     const infAssistantPartialId = InferenceId.make(uuid(0xf223));
 
     const runWithActiveSteer = RunId.make(uuid(0xf204));
+
+    const runWithConsumedSteer = RunId.make(uuid(0xf208));
+    const consumedSteerCommandId = CommandId.make(uuid(0xf258));
+    const consumedSteerMessageId = MessageId.make(uuid(0xf268));
 
     const runWithConsumedUser = RunId.make(uuid(0xf205));
     const turnConsumedUserId = TurnId.make(uuid(0xf215));
@@ -1582,7 +1586,31 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
         runId: runWithActiveSteer,
         error: { message: "interrupted", code: "run.interrupted" },
       }),
-      // 6. Run whose failed turn consumed a user message (consumedTurnId)
+      // 5b. Run with a targeted legacy steer that is later consumed on a replacement run
+      committed(seqNo++, "RunStarted", {
+        runId: runWithConsumedSteer,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(seqNo++, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: runWithActiveSteer,
+          replacementRunId: runWithConsumedSteer,
+        },
+      }),
+      committed(seqNo++, "SteeringMessageQueued", {
+        commandId: consumedSteerCommandId,
+        messageId: consumedSteerMessageId,
+        runId: runWithConsumedSteer,
+        content: steerCommand.content,
+      }),
+      committed(seqNo++, "RunFailed", {
+        runId: runWithConsumedSteer,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      // 6. Run whose failed turn consumed a user message (consumedTurnId) and the legacy steer above
       committed(seqNo++, "RunStarted", {
         runId: runWithConsumedUser,
         commandIds: [COMMAND_ID],
@@ -1592,14 +1620,14 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
         trigger: "runtime-restart",
         continuation: {
           commandId: COMMAND_ID,
-          interruptedRunId: runWithActiveSteer,
+          interruptedRunId: runWithConsumedSteer,
           replacementRunId: runWithConsumedUser,
         },
       }),
       committed(seqNo++, "TurnStarted", {
         runId: runWithConsumedUser,
         turnId: turnConsumedUserId,
-        inputMessageIds: [MESSAGE_ID],
+        inputMessageIds: [MESSAGE_ID, consumedSteerMessageId],
       }),
       committed(seqNo++, "InferenceStarted", {
         runId: runWithConsumedUser,
@@ -1707,7 +1735,7 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
       }),
     ]);
 
-    // Push all 8 runs past the 32-run retention window with 34 bare interrupted recoveries
+    // Push all 9 runs past both the 32-run count window and the 256-seq window (90 * 3 = 270 seqs)
     let prevRun = runWithToolCall;
     let currentRun = RunId.make(uuid(0xf300));
     state = foldReducedState(state, [
@@ -1726,7 +1754,7 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
       }),
     ]);
 
-    for (let cycle = 1; cycle <= 34; cycle += 1) {
+    for (let cycle = 1; cycle <= 90; cycle += 1) {
       const nextRun = RunId.make(uuid(0xf300 + cycle));
       state = foldReducedState(state, [
         committed(seqNo++, "RunFailed", {
@@ -1751,13 +1779,13 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
       currentRun = nextRun;
     }
 
-    // Bare attempt beyond the 32-run window is pruned along with its failed turn, inference, and continuation
+    // Bare attempt beyond both windows is pruned along with its failed turn, inference, and continuation
     expect(state.runs.has(runBarePruned)).toBe(false);
     expect(state.turns.has(turnBarePruned)).toBe(false);
     expect(state.inferences.has(infBarePruned)).toBe(false);
     expect(state.recoveryContinuations.has(runWithCompletedTurn)).toBe(false);
 
-    // All 7 referenced/progress-bearing runs stay intact
+    // All 8 referenced/progress-bearing runs stay intact (including consumed legacy steer admission runId)
     expect(state.runs.has(runWithCompletedTurn)).toBe(true);
     expect(state.turns.has(turnCompletedId)).toBe(true);
     expect(state.runs.has(runWithAssistant)).toBe(true);
@@ -1765,6 +1793,7 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
     expect(state.runs.has(runWithAssistantPartial)).toBe(true);
     expect(state.turns.has(turnAssistantPartialId)).toBe(true);
     expect(state.runs.has(runWithActiveSteer)).toBe(true);
+    expect(state.runs.has(runWithConsumedSteer)).toBe(true);
     expect(state.runs.has(runWithConsumedUser)).toBe(true);
     expect(state.turns.has(turnConsumedUserId)).toBe(true);
     expect(state.runs.has(runWithCompletedInference)).toBe(true);
@@ -1791,6 +1820,9 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
       if ((msg._tag === "User" || msg._tag === "Steering") && msg.consumedTurnId !== undefined) {
         expect(state.turns.has(msg.consumedTurnId)).toBe(true);
       }
+      if (msg._tag === "Steering") {
+        expect(state.runs.has(msg.runId)).toBe(true);
+      }
       if (msg._tag === "Assistant" || msg._tag === "AssistantPartial") {
         expect(state.runs.has(msg.runId)).toBe(true);
         expect(state.turns.has(msg.turnId)).toBe(true);
@@ -1800,6 +1832,188 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
       expect(state.runs.has(replacementRunId)).toBe(true);
       expect(state.runs.has(cont.interruptedRunId)).toBe(true);
     }
+  });
+
+  it("retains every interrupted run and failed inference in a 120-event batch of 40 recoveries and preserves pure reducer associativity", () => {
+    const startupRestartReason = "runtime restarted before lifecycle completed";
+    const isStartupRestartFailure = (
+      error: { readonly details?: unknown } | undefined,
+    ): boolean => {
+      const details = error?.details;
+      return (
+        typeof details === "object" &&
+        details !== null &&
+        "reason" in details &&
+        details.reason === startupRestartReason
+      );
+    };
+    // Mirrors downstream describeRunRestart classification from stateAfter
+    const describeRunRestartState = (
+      state: ReturnType<typeof reduceCommittedEvents>,
+      runId: RunId,
+    ): "tool" | "inference" | "between" => {
+      const hasFailedTool = Array.from(state.toolCalls.values()).some(
+        (tool) =>
+          tool.decision?._tag === "Created" &&
+          tool.decision.runId === runId &&
+          tool.startedSeq !== undefined &&
+          tool.terminal?._tag === "Failed" &&
+          isStartupRestartFailure(tool.terminal.error),
+      );
+      if (hasFailedTool) return "tool";
+      const hasFailedInference = Array.from(state.inferences.values()).some(
+        (inference) =>
+          inference.runId === runId &&
+          inference.terminal?._tag === "Failed" &&
+          isStartupRestartFailure(inference.terminal.error),
+      );
+      return hasFailedInference ? "inference" : "between";
+    };
+
+    // Part 1: 40 minimal 3-event recoveries (InferenceFailed + RunFailed + RecoveryCompleted = 120 events <= 128)
+    let seqNo = 1;
+    const prefixEvents: Array<CommittedDurableEvent> = [
+      committed(seqNo++, "CommandAdmitted", { command }),
+      committed(seqNo++, "CommandStarted", { commandId: COMMAND_ID }),
+      committed(seqNo++, "UserMessageSubmitted", {
+        commandId: COMMAND_ID,
+        messageId: MESSAGE_ID,
+        disposition: "queue",
+        content: command.content,
+      }),
+    ];
+
+    const recoveryCount = 40;
+    const runIdAt = (index: number) => RunId.make(uuid(0x40000 + index));
+    const turnIdAt = (index: number) => TurnId.make(uuid(0x41000 + index));
+    const inferenceIdAt = (index: number) => InferenceId.make(uuid(0x42000 + index));
+    for (let i = 0; i <= recoveryCount; i += 1) {
+      const runId = runIdAt(i);
+      prefixEvents.push(
+        committed(seqNo++, "RunStarted", {
+          runId,
+          commandIds: [COMMAND_ID],
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }),
+      );
+      if (i < recoveryCount) {
+        const turnId = turnIdAt(i);
+        const inferenceId = inferenceIdAt(i);
+        prefixEvents.push(
+          committed(seqNo++, "TurnStarted", { runId, turnId }),
+          committed(seqNo++, "TurnFailed", {
+            runId,
+            turnId,
+            error: {
+              message: "turn interrupted: runtime restarted before lifecycle completed",
+              code: "turn.interrupted",
+              details: { reason: startupRestartReason },
+            },
+          }),
+          committed(seqNo++, "InferenceStarted", { runId, turnId, inferenceId }),
+        );
+      }
+    }
+
+    const batchEvents: Array<CommittedDurableEvent> = [];
+    for (let i = 0; i < recoveryCount; i += 1) {
+      const interruptedRunId = runIdAt(i);
+      const replacementRunId = runIdAt(i + 1);
+      const turnId = turnIdAt(i);
+      const inferenceId = inferenceIdAt(i);
+      batchEvents.push(
+        committed(seqNo++, "InferenceFailed", {
+          runId: interruptedRunId,
+          turnId,
+          inferenceId,
+          error: {
+            message: "inference interrupted: runtime restarted before lifecycle completed",
+            code: "inference.interrupted",
+            details: { reason: startupRestartReason },
+          },
+        }),
+        committed(seqNo++, "RunFailed", {
+          runId: interruptedRunId,
+          error: {
+            message: "run interrupted: runtime restarted before lifecycle completed",
+            code: "run.interrupted",
+            details: { reason: startupRestartReason, runId: interruptedRunId, recoverable: true },
+          },
+        }),
+        committed(seqNo++, "RecoveryCompleted", {
+          trigger: "runtime-restart",
+          continuation: {
+            commandId: COMMAND_ID,
+            interruptedRunId,
+            replacementRunId,
+          },
+        }),
+      );
+    }
+    expect(batchEvents.length).toBe(120);
+
+    const stateBefore = reduceCommittedEvents(prefixEvents);
+    const stateAfter = foldReducedState(stateBefore, batchEvents);
+
+    // Every single one of the 40 interrupted runs and failed inferences stays present in stateAfter
+    for (let i = 0; i < recoveryCount; i += 1) {
+      const runId = runIdAt(i);
+      const inferenceId = inferenceIdAt(i);
+      expect(stateAfter.runs.has(runId)).toBe(true);
+      expect(stateAfter.inferences.has(inferenceId)).toBe(true);
+      expect(describeRunRestartState(stateAfter, runId)).toBe("inference");
+    }
+
+    // Part 2: Pure reducer associativity across the >256-seq pruning boundary
+    let chainRun = runIdAt(recoveryCount);
+    const tailEvents: Array<CommittedDurableEvent> = [];
+    for (let i = 1; i <= 90; i += 1) {
+      const nextRun = RunId.make(uuid(0x43000 + i));
+      tailEvents.push(
+        committed(seqNo++, "RunFailed", {
+          runId: chainRun,
+          error: {
+            message: "run interrupted: runtime restarted before lifecycle completed",
+            code: "run.interrupted",
+            details: { reason: startupRestartReason, runId: chainRun, recoverable: true },
+          },
+        }),
+        committed(seqNo++, "RunStarted", {
+          runId: nextRun,
+          commandIds: [COMMAND_ID],
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }),
+        committed(seqNo++, "RecoveryCompleted", {
+          trigger: "runtime-restart",
+          continuation: {
+            commandId: COMMAND_ID,
+            interruptedRunId: chainRun,
+            replacementRunId: nextRun,
+          },
+        }),
+      );
+      chainRun = nextRun;
+    }
+
+    const allEvents = [...prefixEvents, ...batchEvents, ...tailEvents];
+    const allAtOnce = reduceCommittedEvents(allEvents);
+    const byBatch = foldReducedState(stateAfter, tailEvents);
+    const oneByOne = allEvents.reduce(
+      (acc, entry) => foldReducedState(acc, [entry]),
+      initialReducedState,
+    );
+    let byOddChunks = initialReducedState;
+    for (let offset = 0; offset < allEvents.length; offset += 19) {
+      byOddChunks = foldReducedState(byOddChunks, allEvents.slice(offset, offset + 19));
+    }
+
+    const canonicalCheckpoint = JSON.stringify(encodeReducedStateCheckpoint(allAtOnce));
+    // Once past both the 32-run and 256-seq windows, the earliest batch attempt is actually pruned
+    expect(allAtOnce.runs.has(runIdAt(0))).toBe(false);
+    expect(allAtOnce.inferences.has(inferenceIdAt(0))).toBe(false);
+    expect(JSON.stringify(encodeReducedStateCheckpoint(byBatch))).toBe(canonicalCheckpoint);
+    expect(JSON.stringify(encodeReducedStateCheckpoint(oneByOne))).toBe(canonicalCheckpoint);
+    expect(JSON.stringify(encodeReducedStateCheckpoint(byOddChunks))).toBe(canonicalCheckpoint);
   });
 
   it("keeps ReducedState checkpoint size tightly bounded (< 100 KiB) across 1,000 consecutive run.interrupted recovery cycles", () => {
@@ -1879,11 +2093,11 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
       JSON.stringify(encodeReducedStateCheckpoint(state)),
       "utf8",
     );
-    // 32 retained interrupted runs + 1 active replacement run
-    expect(state.runs.size).toBe(33);
-    expect(state.turns.size).toBe(32);
-    expect(state.inferences.size).toBe(32);
-    expect(state.recoveryContinuations.size).toBe(32);
+    // 37 interrupted runs within the 256-seq window (7 events/cycle) + 1 active replacement run
+    expect(state.runs.size).toBe(38);
+    expect(state.turns.size).toBe(37);
+    expect(state.inferences.size).toBe(37);
+    expect(state.recoveryContinuations.size).toBe(37);
     expect(state.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBe(1_000);
     expect(serializedBytes).toBeLessThan(100 * 1024);
   });

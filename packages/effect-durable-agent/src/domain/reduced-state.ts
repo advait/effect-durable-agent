@@ -880,6 +880,7 @@ export const foldFrameworkBatch = (
         pruneSupersededRecoveryAttempts(
           { runs, recoveryContinuations, turns, inferences, toolCalls, messages },
           commandId,
+          seq,
           undefined,
           undefined,
           runSchedulingRequest?.work._tag === "Recovery"
@@ -897,6 +898,7 @@ export const foldFrameworkBatch = (
         pruneSupersededRecoveryAttempts(
           { runs, recoveryContinuations, turns, inferences, toolCalls, messages },
           commandId,
+          seq,
           undefined,
           undefined,
           runSchedulingRequest?.work._tag === "Recovery"
@@ -1467,6 +1469,7 @@ export const foldFrameworkBatch = (
           pruneSupersededRecoveryAttempts(
             { runs, recoveryContinuations, turns, inferences, toolCalls, messages },
             continuation.commandId,
+            seq,
             continuation.interruptedRunId,
             continuation.replacementRunId,
             runSchedulingRequest?.work._tag === "Recovery"
@@ -1556,15 +1559,17 @@ interface MutableReplayMaps {
 }
 
 const maxRetainedInterruptedRunsPerCommand = 32;
+const minRetainedInterruptedSeqWindow = 256;
 
 /**
- * Drop superseded `run.interrupted` attempts for `commandId` beyond the recent retention window
- * (`maxRetainedInterruptedRunsPerCommand = 32`) while keeping `keepInterruptedRunId`,
- * `keepReplacementRunId`, and any pending deferred-recovery predecessor intact so lagging sink
- * catch-up batches, diagnostics, and predecessor lookups remain accurate. Never prunes runs that
- * own non-failed turns, non-failed inferences, tool calls, turns referenced by any message
- * (`consumedTurnId` or `turnId`), assistant or partial assistant messages, or active targeted
- * legacy steers.
+ * Drop superseded `run.interrupted` attempts for `commandId` outside both the recent count window
+ * (`maxRetainedInterruptedRunsPerCommand = 32`) and the sequence retention window
+ * (`minRetainedInterruptedSeqWindow = 256` from `currentSeq`), while keeping
+ * `keepInterruptedRunId`, `keepReplacementRunId`, and any pending deferred-recovery predecessor
+ * intact so lagging sink catch-up batches, diagnostics, and predecessor lookups remain accurate
+ * while preserving pure reducer associativity. Never prunes runs that own non-failed turns,
+ * non-failed inferences, tool calls, turns referenced by any message (`consumedTurnId` or
+ * `turnId`), assistant or partial assistant messages, or any targeted legacy steer (`runId`).
  */
 const pruneSupersededRecoveryAttempts = (
   maps: Pick<
@@ -1572,6 +1577,7 @@ const pruneSupersededRecoveryAttempts = (
     "runs" | "recoveryContinuations" | "turns" | "inferences" | "toolCalls" | "messages"
   >,
   commandId: CommandId,
+  currentSeq: SequenceNumber,
   keepInterruptedRunId?: RunId,
   keepReplacementRunId?: RunId,
   pendingRecoveryInterruptedRunId?: RunId,
@@ -1597,6 +1603,15 @@ const pruneSupersededRecoveryAttempts = (
   for (let index = 0; index < maxRetainedInterruptedRunsPerCommand; index += 1) {
     const run = interruptedRuns[index];
     if (run !== undefined) protectedRunIds.add(run.runId);
+  }
+  const currentSeqNumber = Number(currentSeq);
+  for (const run of interruptedRuns) {
+    if (
+      run.terminal !== undefined &&
+      currentSeqNumber - Number(run.terminal.seq) <= minRetainedInterruptedSeqWindow
+    ) {
+      protectedRunIds.add(run.runId);
+    }
   }
   if (keepInterruptedRunId !== undefined) protectedRunIds.add(keepInterruptedRunId);
   if (keepReplacementRunId !== undefined) protectedRunIds.add(keepReplacementRunId);
@@ -1655,12 +1670,10 @@ const pruneSupersededRecoveryAttempts = (
         break;
       }
       case "Steering": {
+        candidateIds.delete(message.runId);
         if (message.consumedTurnId !== undefined) {
           const turnRunId = maps.turns.get(message.consumedTurnId)?.runId;
           if (turnRunId !== undefined) candidateIds.delete(turnRunId);
-        }
-        if (message.consumedSeq === undefined && message.cancelledSeq === undefined) {
-          candidateIds.delete(message.runId);
         }
         break;
       }
