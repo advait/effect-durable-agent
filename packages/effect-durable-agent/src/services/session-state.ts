@@ -51,6 +51,7 @@ import { ContextProjection, emptyContextProjection } from "../domain/context-pro
 import { decideRunContinuation } from "../domain/run-continuation-policy";
 import {
   isSessionRecoveryPlanEmpty,
+  normalizeMaxConsecutiveRecoveries,
   planSessionRecovery,
   stepRunLastTurn,
   type RunLastTurn,
@@ -380,11 +381,19 @@ export interface SessionStateOptions {
 export class SessionState extends Context.Service<SessionState, SessionStateShape>()(
   "@effect-durable-agent/SessionState",
 ) {
-  static readonly live = (options?: SessionStateOptions) =>
-    Layer.effect(
-      SessionState,
-      Effect.suspend(() => makeLiveSessionState(options)),
+  static readonly live = (options?: SessionStateOptions) => {
+    const maxConsecutiveRecoveries = normalizeMaxConsecutiveRecoveries(
+      options?.maxConsecutiveRecoveries,
     );
+    return Layer.effect(
+      SessionState,
+      Effect.suspend(() =>
+        makeLiveSessionState(
+          options === undefined ? undefined : { ...options, maxConsecutiveRecoveries },
+        ),
+      ),
+    );
+  };
 
   static readonly Live = SessionState.live();
 }
@@ -443,7 +452,11 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
   const recoveryPolicyOptions =
     options?.maxConsecutiveRecoveries === undefined
       ? undefined
-      : { maxConsecutiveRecoveries: options.maxConsecutiveRecoveries };
+      : {
+          maxConsecutiveRecoveries: normalizeMaxConsecutiveRecoveries(
+            options.maxConsecutiveRecoveries,
+          ),
+        };
   const store = yield* EDASessionStore;
   const liveBus = yield* LiveEventBus;
   const keepAlive = yield* EDAKeepAlive;
@@ -2554,9 +2567,12 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
       const nextPlan = planSessionRecovery(
         yield* currentReduced(),
         undefined,
-        recoveryPolicyOptions,
+        plan.continuation !== undefined && continuationRunId !== undefined
+          ? {
+              maxConsecutiveRecoveries: (plan.continuation.command.consecutiveRecoveries ?? 0) + 2,
+            }
+          : recoveryPolicyOptions,
       );
-      const nextFollowUp = nextPlan.continuation ?? nextPlan.exhaustion;
       const reachedFixedPoint =
         plan.continuation === undefined || continuationRunId === undefined
           ? isSessionRecoveryPlanEmpty(nextPlan)
@@ -2571,8 +2587,9 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
             nextPlan.openCompactions.length === 0 &&
             nextPlan.messageIdsToPause.length === 0 &&
             nextPlan.messageIdsToResume.length === 0 &&
-            nextFollowUp?.inputMessageIds.length === plan.continuation.inputMessageIds.length &&
-            nextFollowUp.inputMessageIds.every((messageId) =>
+            nextPlan.continuation?.inputMessageIds.length ===
+              plan.continuation.inputMessageIds.length &&
+            nextPlan.continuation.inputMessageIds.every((messageId) =>
               plan.continuation?.inputMessageIds.includes(messageId),
             );
       if (!reachedFixedPoint) {

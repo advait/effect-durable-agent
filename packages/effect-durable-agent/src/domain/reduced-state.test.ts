@@ -1303,139 +1303,202 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
     expect(prompt.split("queued while running")).toHaveLength(2);
   });
 
-  it("keeps the immediate predecessor on RecoveryCompleted while pruning strictly earlier superseded attempts", () => {
-    const run1 = RunId.make(uuid(0xf101));
-    const run2 = RunId.make(uuid(0xf102));
-    const run3 = RunId.make(uuid(0xf103));
-    const turn1 = TurnId.make(uuid(0xf111));
-    const turn2 = TurnId.make(uuid(0xf112));
-    const inf1 = InferenceId.make(uuid(0xf121));
-    const inf2 = InferenceId.make(uuid(0xf122));
-
-    const firstRecovery = reduceCommittedEvents([
-      committed(1, "CommandAdmitted", { command }),
-      committed(2, "CommandStarted", { commandId: COMMAND_ID }),
-      committed(3, "RunStarted", {
-        runId: run1,
+  it("retains multi-recovery batches (5 consecutive recoveries) intact for lagging sink diagnostics and consumedTurnId", () => {
+    let seqNo = 1;
+    const batch = [
+      committed(seqNo++, "CommandAdmitted", { command }),
+      committed(seqNo++, "CommandStarted", { commandId: COMMAND_ID }),
+      committed(seqNo++, "UserMessageSubmitted", {
+        commandId: COMMAND_ID,
+        messageId: MESSAGE_ID,
+        disposition: "queue",
+        content: command.content,
+      }),
+      committed(seqNo++, "RunStarted", {
+        runId: RunId.make(uuid(0xf100)),
         commandIds: [COMMAND_ID],
         modelSelection: { provider: "test", modelId: "test-model" },
       }),
-      committed(4, "TurnStarted", { runId: run1, turnId: turn1 }),
-      committed(5, "InferenceStarted", { runId: run1, turnId: turn1, inferenceId: inf1 }),
-      committed(6, "InferenceFailed", {
-        runId: run1,
-        turnId: turn1,
-        inferenceId: inf1,
-        error: { message: "interrupted", code: "inference.interrupted" },
-      }),
-      committed(7, "TurnFailed", {
-        runId: run1,
-        turnId: turn1,
-        error: { message: "interrupted", code: "turn.interrupted" },
-      }),
-      committed(8, "RunFailed", {
-        runId: run1,
-        error: { message: "interrupted", code: "run.interrupted" },
-      }),
-      committed(9, "RunStarted", {
-        runId: run2,
-        commandIds: [COMMAND_ID],
-        modelSelection: { provider: "test", modelId: "test-model" },
-      }),
-      committed(10, "RecoveryCompleted", {
-        trigger: "runtime-restart",
-        continuation: { commandId: COMMAND_ID, interruptedRunId: run1, replacementRunId: run2 },
-      }),
-    ]);
+    ];
 
-    // Immediate predecessor run1 and its turns/inferences/continuation stay intact
-    expect(firstRecovery.runs.has(run1)).toBe(true);
-    expect(firstRecovery.turns.has(turn1)).toBe(true);
-    expect(firstRecovery.inferences.has(inf1)).toBe(true);
-    expect(firstRecovery.recoveryContinuations.has(run2)).toBe(true);
-    expect(firstRecovery.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBe(1);
+    const interruptedRuns: Array<RunId> = [];
+    const interruptedTurns: Array<TurnId> = [];
+    const interruptedInferences: Array<InferenceId> = [];
+    const replacementRuns: Array<RunId> = [];
+    let currentRun = RunId.make(uuid(0xf100));
 
-    const secondRecovery = foldReducedState(firstRecovery, [
-      committed(11, "TurnStarted", { runId: run2, turnId: turn2 }),
-      committed(12, "InferenceStarted", { runId: run2, turnId: turn2, inferenceId: inf2 }),
-      committed(13, "InferenceFailed", {
-        runId: run2,
-        turnId: turn2,
-        inferenceId: inf2,
-        error: { message: "interrupted", code: "inference.interrupted" },
-      }),
-      committed(14, "TurnFailed", {
-        runId: run2,
-        turnId: turn2,
-        error: { message: "interrupted", code: "turn.interrupted" },
-      }),
-      committed(15, "RunFailed", {
-        runId: run2,
-        error: { message: "interrupted", code: "run.interrupted" },
-      }),
-      committed(16, "RunStarted", {
-        runId: run3,
-        commandIds: [COMMAND_ID],
-        modelSelection: { provider: "test", modelId: "test-model" },
-      }),
-      committed(17, "RecoveryCompleted", {
-        trigger: "runtime-restart",
-        continuation: { commandId: COMMAND_ID, interruptedRunId: run2, replacementRunId: run3 },
-      }),
-    ]);
+    for (let cycle = 1; cycle <= 5; cycle += 1) {
+      const turnId = TurnId.make(uuid(0xf110 + cycle));
+      const infId = InferenceId.make(uuid(0xf120 + cycle));
+      const nextRun = RunId.make(uuid(0xf100 + cycle));
+      interruptedRuns.push(currentRun);
+      interruptedTurns.push(turnId);
+      interruptedInferences.push(infId);
+      replacementRuns.push(nextRun);
+      batch.push(
+        committed(seqNo++, "TurnStarted", {
+          runId: currentRun,
+          turnId,
+          ...(cycle === 1 ? { inputMessageIds: [MESSAGE_ID] } : {}),
+        }),
+        committed(seqNo++, "InferenceStarted", {
+          runId: currentRun,
+          turnId,
+          inferenceId: infId,
+        }),
+        committed(seqNo++, "InferenceFailed", {
+          runId: currentRun,
+          turnId,
+          inferenceId: infId,
+          error: { message: "interrupted", code: "inference.interrupted" },
+        }),
+        committed(seqNo++, "TurnFailed", {
+          runId: currentRun,
+          turnId,
+          error: { message: "interrupted", code: "turn.interrupted" },
+        }),
+        committed(seqNo++, "RunFailed", {
+          runId: currentRun,
+          error: { message: "interrupted", code: "run.interrupted" },
+        }),
+        committed(seqNo++, "RunStarted", {
+          runId: nextRun,
+          commandIds: [COMMAND_ID],
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }),
+        committed(seqNo++, "RecoveryCompleted", {
+          trigger: "runtime-restart",
+          continuation: {
+            commandId: COMMAND_ID,
+            interruptedRunId: currentRun,
+            replacementRunId: nextRun,
+          },
+        }),
+      );
+      currentRun = nextRun;
+    }
 
-    // Strictly earlier run1 is pruned; immediate predecessor run2 and current run3 stay intact
-    expect(secondRecovery.runs.has(run1)).toBe(false);
-    expect(secondRecovery.turns.has(turn1)).toBe(false);
-    expect(secondRecovery.inferences.has(inf1)).toBe(false);
-    expect(secondRecovery.recoveryContinuations.has(run2)).toBe(false);
-    expect(secondRecovery.runs.has(run2)).toBe(true);
-    expect(secondRecovery.runs.has(run3)).toBe(true);
-    expect(secondRecovery.turns.has(turn2)).toBe(true);
-    expect(secondRecovery.inferences.has(inf2)).toBe(true);
-    expect(secondRecovery.recoveryContinuations.has(run3)).toBe(true);
-    // Pruning never resets consecutiveRecoveries
-    expect(secondRecovery.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBe(2);
+    const state = reduceCommittedEvents(batch);
+    // All 5 interrupted runs, their turns, inferences, and continuations stay intact
+    for (const runId of interruptedRuns) expect(state.runs.has(runId)).toBe(true);
+    for (const turnId of interruptedTurns) expect(state.turns.has(turnId)).toBe(true);
+    for (const infId of interruptedInferences) expect(state.inferences.has(infId)).toBe(true);
+    for (const repRunId of replacementRuns) {
+      expect(state.recoveryContinuations.has(repRunId)).toBe(true);
+    }
+    expect(state.runs.has(currentRun)).toBe(true);
+    const firstTurnId = interruptedTurns[0];
+    expect(firstTurnId).toBeDefined();
+    const userMessage = state.messages.get(MESSAGE_ID);
+    const consumedTurnId = userMessage?._tag === "User" ? userMessage.consumedTurnId : undefined;
+    expect(consumedTurnId).toBe(firstTurnId);
+    expect(consumedTurnId !== undefined && state.turns.has(consumedTurnId)).toBe(true);
+    expect(state.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBe(5);
 
     // TurnCompleted resets consecutiveRecoveries
-    const turn3 = TurnId.make(uuid(0xf113));
-    const afterProgress = foldReducedState(secondRecovery, [
-      committed(18, "TurnStarted", { runId: run3, turnId: turn3 }),
-      committed(19, "TurnCompleted", { runId: run3, turnId: turn3 }),
+    const finalTurn = TurnId.make(uuid(0xf199));
+    const afterProgress = foldReducedState(state, [
+      committed(seqNo++, "TurnStarted", { runId: currentRun, turnId: finalTurn }),
+      committed(seqNo++, "TurnCompleted", { runId: currentRun, turnId: finalTurn }),
     ]);
     expect(afterProgress.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBeUndefined();
   });
 
-  it("does not prune earlier superseded runs with completed turns, assistant messages, or active targeted steers", () => {
+  it("prunes bare attempts beyond the 32-run retention window while preserving referenced runs", () => {
+    const runBarePruned = RunId.make(uuid(0xf200));
+    const turnBarePruned = TurnId.make(uuid(0xf210));
+    const infBarePruned = InferenceId.make(uuid(0xf220));
+
     const runWithCompletedTurn = RunId.make(uuid(0xf201));
-    const runWithAssistant = RunId.make(uuid(0xf202));
-    const runWithActiveSteer = RunId.make(uuid(0xf203));
-    const runLatest = RunId.make(uuid(0xf204));
-    const runCurrent = RunId.make(uuid(0xf205));
     const turnCompletedId = TurnId.make(uuid(0xf211));
+
+    const runWithAssistant = RunId.make(uuid(0xf202));
     const turnAssistantId = TurnId.make(uuid(0xf212));
     const infAssistantId = InferenceId.make(uuid(0xf222));
 
-    const state = reduceCommittedEvents([
-      committed(1, "CommandAdmitted", { command }),
-      committed(2, "CommandStarted", { commandId: COMMAND_ID }),
-      committed(3, "RunStarted", {
+    const runWithAssistantPartial = RunId.make(uuid(0xf203));
+    const turnAssistantPartialId = TurnId.make(uuid(0xf213));
+    const infAssistantPartialId = InferenceId.make(uuid(0xf223));
+
+    const runWithActiveSteer = RunId.make(uuid(0xf204));
+
+    const runWithConsumedUser = RunId.make(uuid(0xf205));
+    const turnConsumedUserId = TurnId.make(uuid(0xf215));
+    const infConsumedUserId = InferenceId.make(uuid(0xf225));
+
+    const runWithCompletedInference = RunId.make(uuid(0xf206));
+    const turnCompletedInfId = TurnId.make(uuid(0xf216));
+    const infCompletedId = InferenceId.make(uuid(0xf226));
+
+    const runWithToolCall = RunId.make(uuid(0xf207));
+    const turnToolCallId = TurnId.make(uuid(0xf217));
+    const infToolCallId = InferenceId.make(uuid(0xf227));
+    const protectedToolCallId = ToolCallId.make(uuid(0xf247));
+
+    let seqNo = 1;
+    let state = reduceCommittedEvents([
+      committed(seqNo++, "CommandAdmitted", { command }),
+      committed(seqNo++, "CommandStarted", { commandId: COMMAND_ID }),
+      committed(seqNo++, "UserMessageSubmitted", {
+        commandId: COMMAND_ID,
+        messageId: MESSAGE_ID,
+        disposition: "queue",
+        content: command.content,
+      }),
+      // 1. Bare interrupted run (should be pruned once >32 newer interrupted runs follow)
+      committed(seqNo++, "RunStarted", {
+        runId: runBarePruned,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(seqNo++, "TurnStarted", { runId: runBarePruned, turnId: turnBarePruned }),
+      committed(seqNo++, "InferenceStarted", {
+        runId: runBarePruned,
+        turnId: turnBarePruned,
+        inferenceId: infBarePruned,
+      }),
+      committed(seqNo++, "InferenceFailed", {
+        runId: runBarePruned,
+        turnId: turnBarePruned,
+        inferenceId: infBarePruned,
+        error: { message: "interrupted", code: "inference.interrupted" },
+      }),
+      committed(seqNo++, "TurnFailed", {
+        runId: runBarePruned,
+        turnId: turnBarePruned,
+        error: { message: "interrupted", code: "turn.interrupted" },
+      }),
+      committed(seqNo++, "RunFailed", {
+        runId: runBarePruned,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      // 2. Run with completed turn
+      committed(seqNo++, "RunStarted", {
         runId: runWithCompletedTurn,
         commandIds: [COMMAND_ID],
         modelSelection: { provider: "test", modelId: "test-model" },
       }),
-      committed(4, "TurnStarted", { runId: runWithCompletedTurn, turnId: turnCompletedId }),
-      committed(5, "TurnCompleted", { runId: runWithCompletedTurn, turnId: turnCompletedId }),
-      committed(6, "RunFailed", {
+      committed(seqNo++, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: runBarePruned,
+          replacementRunId: runWithCompletedTurn,
+        },
+      }),
+      committed(seqNo++, "TurnStarted", { runId: runWithCompletedTurn, turnId: turnCompletedId }),
+      committed(seqNo++, "TurnCompleted", { runId: runWithCompletedTurn, turnId: turnCompletedId }),
+      committed(seqNo++, "RunFailed", {
         runId: runWithCompletedTurn,
         error: { message: "interrupted", code: "run.interrupted" },
       }),
-      committed(7, "RunStarted", {
+      // 3. Run with committed assistant message
+      committed(seqNo++, "RunStarted", {
         runId: runWithAssistant,
         commandIds: [COMMAND_ID],
         modelSelection: { provider: "test", modelId: "test-model" },
       }),
-      committed(8, "RecoveryCompleted", {
+      committed(seqNo++, "RecoveryCompleted", {
         trigger: "runtime-restart",
         continuation: {
           commandId: COMMAND_ID,
@@ -1443,86 +1506,303 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
           replacementRunId: runWithAssistant,
         },
       }),
-      committed(9, "TurnStarted", { runId: runWithAssistant, turnId: turnAssistantId }),
-      committed(10, "AssistantMessageCommitted", {
+      committed(seqNo++, "TurnStarted", { runId: runWithAssistant, turnId: turnAssistantId }),
+      committed(seqNo++, "AssistantMessageCommitted", {
         messageId: MessageId.make(uuid(0xf230)),
         runId: runWithAssistant,
         turnId: turnAssistantId,
         inferenceId: infAssistantId,
         promptParts: [Prompt.textPart({ text: "partial progress" })],
       }),
-      committed(11, "TurnFailed", {
+      committed(seqNo++, "TurnFailed", {
         runId: runWithAssistant,
         turnId: turnAssistantId,
         error: { message: "interrupted", code: "turn.interrupted" },
       }),
-      committed(12, "RunFailed", {
+      committed(seqNo++, "RunFailed", {
         runId: runWithAssistant,
         error: { message: "interrupted", code: "run.interrupted" },
       }),
-      committed(13, "RunStarted", {
-        runId: runWithActiveSteer,
+      // 4. Run with committed assistant partial message
+      committed(seqNo++, "RunStarted", {
+        runId: runWithAssistantPartial,
         commandIds: [COMMAND_ID],
         modelSelection: { provider: "test", modelId: "test-model" },
       }),
-      committed(14, "RecoveryCompleted", {
+      committed(seqNo++, "RecoveryCompleted", {
         trigger: "runtime-restart",
         continuation: {
           commandId: COMMAND_ID,
           interruptedRunId: runWithAssistant,
+          replacementRunId: runWithAssistantPartial,
+        },
+      }),
+      committed(seqNo++, "TurnStarted", {
+        runId: runWithAssistantPartial,
+        turnId: turnAssistantPartialId,
+      }),
+      committed(seqNo++, "AssistantPartialCommitted", {
+        messageId: MessageId.make(uuid(0xf231)),
+        runId: runWithAssistantPartial,
+        turnId: turnAssistantPartialId,
+        inferenceId: infAssistantPartialId,
+        promptParts: [Prompt.textPart({ text: "streamed partial" })],
+        reason: "interrupted",
+      }),
+      committed(seqNo++, "TurnFailed", {
+        runId: runWithAssistantPartial,
+        turnId: turnAssistantPartialId,
+        error: { message: "interrupted", code: "turn.interrupted" },
+      }),
+      committed(seqNo++, "RunFailed", {
+        runId: runWithAssistantPartial,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      // 5. Run with active targeted legacy steer
+      committed(seqNo++, "RunStarted", {
+        runId: runWithActiveSteer,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(seqNo++, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: runWithAssistantPartial,
           replacementRunId: runWithActiveSteer,
         },
       }),
-      committed(15, "SteeringMessageQueued", {
+      committed(seqNo++, "SteeringMessageQueued", {
         commandId: STEER_COMMAND_ID,
         messageId: STEERING_MESSAGE_ID,
         runId: runWithActiveSteer,
         content: steerCommand.content,
       }),
-      committed(16, "RunFailed", {
+      committed(seqNo++, "RunFailed", {
         runId: runWithActiveSteer,
         error: { message: "interrupted", code: "run.interrupted" },
       }),
-      committed(17, "RunStarted", {
-        runId: runLatest,
+      // 6. Run whose failed turn consumed a user message (consumedTurnId)
+      committed(seqNo++, "RunStarted", {
+        runId: runWithConsumedUser,
         commandIds: [COMMAND_ID],
         modelSelection: { provider: "test", modelId: "test-model" },
       }),
-      committed(18, "RecoveryCompleted", {
+      committed(seqNo++, "RecoveryCompleted", {
         trigger: "runtime-restart",
         continuation: {
           commandId: COMMAND_ID,
           interruptedRunId: runWithActiveSteer,
-          replacementRunId: runLatest,
+          replacementRunId: runWithConsumedUser,
         },
       }),
-      committed(19, "RunFailed", {
-        runId: runLatest,
+      committed(seqNo++, "TurnStarted", {
+        runId: runWithConsumedUser,
+        turnId: turnConsumedUserId,
+        inputMessageIds: [MESSAGE_ID],
+      }),
+      committed(seqNo++, "InferenceStarted", {
+        runId: runWithConsumedUser,
+        turnId: turnConsumedUserId,
+        inferenceId: infConsumedUserId,
+      }),
+      committed(seqNo++, "InferenceFailed", {
+        runId: runWithConsumedUser,
+        turnId: turnConsumedUserId,
+        inferenceId: infConsumedUserId,
+        error: { message: "interrupted", code: "inference.interrupted" },
+      }),
+      committed(seqNo++, "TurnFailed", {
+        runId: runWithConsumedUser,
+        turnId: turnConsumedUserId,
+        error: { message: "interrupted", code: "turn.interrupted" },
+      }),
+      committed(seqNo++, "RunFailed", {
+        runId: runWithConsumedUser,
         error: { message: "interrupted", code: "run.interrupted" },
       }),
-      committed(20, "RunStarted", {
-        runId: runCurrent,
+      // 7. Run with a completed inference whose turn later failed
+      committed(seqNo++, "RunStarted", {
+        runId: runWithCompletedInference,
         commandIds: [COMMAND_ID],
         modelSelection: { provider: "test", modelId: "test-model" },
       }),
-      committed(21, "RecoveryCompleted", {
+      committed(seqNo++, "RecoveryCompleted", {
         trigger: "runtime-restart",
         continuation: {
           commandId: COMMAND_ID,
-          interruptedRunId: runLatest,
-          replacementRunId: runCurrent,
+          interruptedRunId: runWithConsumedUser,
+          replacementRunId: runWithCompletedInference,
+        },
+      }),
+      committed(seqNo++, "TurnStarted", {
+        runId: runWithCompletedInference,
+        turnId: turnCompletedInfId,
+      }),
+      committed(seqNo++, "InferenceStarted", {
+        runId: runWithCompletedInference,
+        turnId: turnCompletedInfId,
+        inferenceId: infCompletedId,
+      }),
+      committed(seqNo++, "InferenceCompleted", {
+        runId: runWithCompletedInference,
+        turnId: turnCompletedInfId,
+        inferenceId: infCompletedId,
+      }),
+      committed(seqNo++, "TurnFailed", {
+        runId: runWithCompletedInference,
+        turnId: turnCompletedInfId,
+        error: { message: "interrupted", code: "turn.interrupted" },
+      }),
+      committed(seqNo++, "RunFailed", {
+        runId: runWithCompletedInference,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      // 8. Run with a tool call whose turn failed
+      committed(seqNo++, "RunStarted", {
+        runId: runWithToolCall,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(seqNo++, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: runWithCompletedInference,
+          replacementRunId: runWithToolCall,
+        },
+      }),
+      committed(seqNo++, "TurnStarted", { runId: runWithToolCall, turnId: turnToolCallId }),
+      committed(seqNo++, "InferenceStarted", {
+        runId: runWithToolCall,
+        turnId: turnToolCallId,
+        inferenceId: infToolCallId,
+      }),
+      committed(seqNo++, "InferenceFailed", {
+        runId: runWithToolCall,
+        turnId: turnToolCallId,
+        inferenceId: infToolCallId,
+        error: { message: "interrupted", code: "inference.interrupted" },
+      }),
+      committed(seqNo++, "ToolCallCreated", {
+        runId: runWithToolCall,
+        turnId: turnToolCallId,
+        inferenceId: infToolCallId,
+        toolCallId: protectedToolCallId,
+        promptPart: Prompt.toolCallPart({
+          id: ProviderPartId.make("tool-protected"),
+          name: ToolName.make("noop"),
+          params: {},
+          providerExecuted: false,
+        }),
+      }),
+      committed(seqNo++, "TurnFailed", {
+        runId: runWithToolCall,
+        turnId: turnToolCallId,
+        error: { message: "interrupted", code: "turn.interrupted" },
+      }),
+      committed(seqNo++, "RunFailed", {
+        runId: runWithToolCall,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+    ]);
+
+    // Push all 8 runs past the 32-run retention window with 34 bare interrupted recoveries
+    let prevRun = runWithToolCall;
+    let currentRun = RunId.make(uuid(0xf300));
+    state = foldReducedState(state, [
+      committed(seqNo++, "RunStarted", {
+        runId: currentRun,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(seqNo++, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: prevRun,
+          replacementRunId: currentRun,
         },
       }),
     ]);
 
+    for (let cycle = 1; cycle <= 34; cycle += 1) {
+      const nextRun = RunId.make(uuid(0xf300 + cycle));
+      state = foldReducedState(state, [
+        committed(seqNo++, "RunFailed", {
+          runId: currentRun,
+          error: { message: "interrupted", code: "run.interrupted" },
+        }),
+        committed(seqNo++, "RunStarted", {
+          runId: nextRun,
+          commandIds: [COMMAND_ID],
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }),
+        committed(seqNo++, "RecoveryCompleted", {
+          trigger: "runtime-restart",
+          continuation: {
+            commandId: COMMAND_ID,
+            interruptedRunId: currentRun,
+            replacementRunId: nextRun,
+          },
+        }),
+      ]);
+      prevRun = currentRun;
+      currentRun = nextRun;
+    }
+
+    // Bare attempt beyond the 32-run window is pruned along with its failed turn, inference, and continuation
+    expect(state.runs.has(runBarePruned)).toBe(false);
+    expect(state.turns.has(turnBarePruned)).toBe(false);
+    expect(state.inferences.has(infBarePruned)).toBe(false);
+    expect(state.recoveryContinuations.has(runWithCompletedTurn)).toBe(false);
+
+    // All 7 referenced/progress-bearing runs stay intact
     expect(state.runs.has(runWithCompletedTurn)).toBe(true);
+    expect(state.turns.has(turnCompletedId)).toBe(true);
     expect(state.runs.has(runWithAssistant)).toBe(true);
+    expect(state.turns.has(turnAssistantId)).toBe(true);
+    expect(state.runs.has(runWithAssistantPartial)).toBe(true);
+    expect(state.turns.has(turnAssistantPartialId)).toBe(true);
     expect(state.runs.has(runWithActiveSteer)).toBe(true);
-    expect(state.runs.has(runLatest)).toBe(true);
-    expect(state.runs.has(runCurrent)).toBe(true);
+    expect(state.runs.has(runWithConsumedUser)).toBe(true);
+    expect(state.turns.has(turnConsumedUserId)).toBe(true);
+    expect(state.runs.has(runWithCompletedInference)).toBe(true);
+    expect(state.inferences.has(infCompletedId)).toBe(true);
+    expect(state.runs.has(runWithToolCall)).toBe(true);
+    expect(state.turns.has(turnToolCallId)).toBe(true);
+    expect(state.toolCalls.has(protectedToolCallId)).toBe(true);
+
+    // Zero dangling references across turns, inferences, toolCalls, messages, and recoveryContinuations
+    for (const turn of state.turns.values()) {
+      expect(state.runs.has(turn.runId)).toBe(true);
+    }
+    for (const inf of state.inferences.values()) {
+      expect(state.runs.has(inf.runId)).toBe(true);
+      expect(state.turns.has(inf.turnId)).toBe(true);
+    }
+    for (const tool of state.toolCalls.values()) {
+      if (tool.decision !== undefined) {
+        expect(state.runs.has(tool.decision.runId)).toBe(true);
+        expect(state.turns.has(tool.decision.turnId)).toBe(true);
+      }
+    }
+    for (const msg of state.messages.values()) {
+      if ((msg._tag === "User" || msg._tag === "Steering") && msg.consumedTurnId !== undefined) {
+        expect(state.turns.has(msg.consumedTurnId)).toBe(true);
+      }
+      if (msg._tag === "Assistant" || msg._tag === "AssistantPartial") {
+        expect(state.runs.has(msg.runId)).toBe(true);
+        expect(state.turns.has(msg.turnId)).toBe(true);
+      }
+    }
+    for (const [replacementRunId, cont] of state.recoveryContinuations) {
+      expect(state.runs.has(replacementRunId)).toBe(true);
+      expect(state.runs.has(cont.interruptedRunId)).toBe(true);
+    }
   });
 
-  it("keeps ReducedState checkpoint size bounded (< 50 KiB) across 1,000 consecutive run.interrupted recovery cycles", () => {
+  it("keeps ReducedState checkpoint size tightly bounded (< 100 KiB) across 1,000 consecutive run.interrupted recovery cycles", () => {
     let seqNo = 1;
     let currentRun = RunId.make(uuid(0x10000));
     let state = reduceCommittedEvents([
@@ -1599,11 +1879,12 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
       JSON.stringify(encodeReducedStateCheckpoint(state)),
       "utf8",
     );
-    expect(state.runs.size).toBe(2);
-    expect(state.turns.size).toBe(1);
-    expect(state.inferences.size).toBe(1);
-    expect(state.recoveryContinuations.size).toBe(1);
+    // 32 retained interrupted runs + 1 active replacement run
+    expect(state.runs.size).toBe(33);
+    expect(state.turns.size).toBe(32);
+    expect(state.inferences.size).toBe(32);
+    expect(state.recoveryContinuations.size).toBe(32);
     expect(state.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBe(1_000);
-    expect(serializedBytes).toBeLessThan(50 * 1024);
+    expect(serializedBytes).toBeLessThan(100 * 1024);
   });
 });
