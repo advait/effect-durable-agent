@@ -163,7 +163,7 @@ describe("reduced-state", () => {
   });
 
   it.each([false, true])(
-    "keeps active lifecycle records across context rebase while pruning completed history (v8 checkpoint %s)",
+    "keeps active lifecycle records across context rebase while pruning completed history (v9 checkpoint %s)",
     async (checkpointed) => {
       const COMPLETED_COMMAND_ID = CommandId.make(uuid(0xa101));
       const COMPLETED_RUN_ID = RunId.make(uuid(0xa102));
@@ -205,7 +205,7 @@ describe("reduced-state", () => {
             checkpointed
               ? Effect.succeed({
                   name,
-                  schemaVersion: 8,
+                  schemaVersion: 9,
                   throughSeq: SequenceNumber.make(9),
                   payload: encodeReducedStateCheckpoint(reduceCommittedEvents(prefix)),
                   updatedAtMs: 1,
@@ -232,7 +232,7 @@ describe("reduced-state", () => {
   );
 
   it.each([false, true])(
-    "retains budgets through rebase and replay and deduplicates toolCallId (v8 checkpoint %s)",
+    "retains budgets through rebase and replay and deduplicates toolCallId (v9 checkpoint %s)",
     async (withCheckpoint) => {
       const PRE_REBASE_REJECT_TURN = TurnId.make(uuid(0xa201));
       const reject = (n: number, turnId: TurnId = TURN_ID) =>
@@ -291,7 +291,7 @@ describe("reduced-state", () => {
             withCheckpoint
               ? Effect.succeed({
                   name,
-                  schemaVersion: 8,
+                  schemaVersion: 9,
                   throughSeq: SequenceNumber.make(11),
                   payload: encodeReducedStateCheckpoint(reduceCommittedEvents(prefix)),
                   updatedAtMs: 1,
@@ -326,7 +326,7 @@ describe("reduced-state", () => {
   });
 
   it("uses the current checkpoint schema version", () => {
-    assert.strictEqual(frameworkReducedStateReducerSchemaVersion, 8);
+    assert.strictEqual(frameworkReducedStateReducerSchemaVersion, 9);
   });
 
   it("folds and checkpoint-hydrates imported assistant context", () => {
@@ -1301,5 +1301,309 @@ describe("a context rebase keeps every message no turn has consumed (OPP-080)", 
     expect(state.commandQueues.pendingQueue).toEqual([]);
     const prompt = JSON.stringify(contextProjectionPrompt(state, undefined));
     expect(prompt.split("queued while running")).toHaveLength(2);
+  });
+
+  it("keeps the immediate predecessor on RecoveryCompleted while pruning strictly earlier superseded attempts", () => {
+    const run1 = RunId.make(uuid(0xf101));
+    const run2 = RunId.make(uuid(0xf102));
+    const run3 = RunId.make(uuid(0xf103));
+    const turn1 = TurnId.make(uuid(0xf111));
+    const turn2 = TurnId.make(uuid(0xf112));
+    const inf1 = InferenceId.make(uuid(0xf121));
+    const inf2 = InferenceId.make(uuid(0xf122));
+
+    const firstRecovery = reduceCommittedEvents([
+      committed(1, "CommandAdmitted", { command }),
+      committed(2, "CommandStarted", { commandId: COMMAND_ID }),
+      committed(3, "RunStarted", {
+        runId: run1,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(4, "TurnStarted", { runId: run1, turnId: turn1 }),
+      committed(5, "InferenceStarted", { runId: run1, turnId: turn1, inferenceId: inf1 }),
+      committed(6, "InferenceFailed", {
+        runId: run1,
+        turnId: turn1,
+        inferenceId: inf1,
+        error: { message: "interrupted", code: "inference.interrupted" },
+      }),
+      committed(7, "TurnFailed", {
+        runId: run1,
+        turnId: turn1,
+        error: { message: "interrupted", code: "turn.interrupted" },
+      }),
+      committed(8, "RunFailed", {
+        runId: run1,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      committed(9, "RunStarted", {
+        runId: run2,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(10, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: { commandId: COMMAND_ID, interruptedRunId: run1, replacementRunId: run2 },
+      }),
+    ]);
+
+    // Immediate predecessor run1 and its turns/inferences/continuation stay intact
+    expect(firstRecovery.runs.has(run1)).toBe(true);
+    expect(firstRecovery.turns.has(turn1)).toBe(true);
+    expect(firstRecovery.inferences.has(inf1)).toBe(true);
+    expect(firstRecovery.recoveryContinuations.has(run2)).toBe(true);
+    expect(firstRecovery.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBe(1);
+
+    const secondRecovery = foldReducedState(firstRecovery, [
+      committed(11, "TurnStarted", { runId: run2, turnId: turn2 }),
+      committed(12, "InferenceStarted", { runId: run2, turnId: turn2, inferenceId: inf2 }),
+      committed(13, "InferenceFailed", {
+        runId: run2,
+        turnId: turn2,
+        inferenceId: inf2,
+        error: { message: "interrupted", code: "inference.interrupted" },
+      }),
+      committed(14, "TurnFailed", {
+        runId: run2,
+        turnId: turn2,
+        error: { message: "interrupted", code: "turn.interrupted" },
+      }),
+      committed(15, "RunFailed", {
+        runId: run2,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      committed(16, "RunStarted", {
+        runId: run3,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(17, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: { commandId: COMMAND_ID, interruptedRunId: run2, replacementRunId: run3 },
+      }),
+    ]);
+
+    // Strictly earlier run1 is pruned; immediate predecessor run2 and current run3 stay intact
+    expect(secondRecovery.runs.has(run1)).toBe(false);
+    expect(secondRecovery.turns.has(turn1)).toBe(false);
+    expect(secondRecovery.inferences.has(inf1)).toBe(false);
+    expect(secondRecovery.recoveryContinuations.has(run2)).toBe(false);
+    expect(secondRecovery.runs.has(run2)).toBe(true);
+    expect(secondRecovery.runs.has(run3)).toBe(true);
+    expect(secondRecovery.turns.has(turn2)).toBe(true);
+    expect(secondRecovery.inferences.has(inf2)).toBe(true);
+    expect(secondRecovery.recoveryContinuations.has(run3)).toBe(true);
+    // Pruning never resets consecutiveRecoveries
+    expect(secondRecovery.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBe(2);
+
+    // TurnCompleted resets consecutiveRecoveries
+    const turn3 = TurnId.make(uuid(0xf113));
+    const afterProgress = foldReducedState(secondRecovery, [
+      committed(18, "TurnStarted", { runId: run3, turnId: turn3 }),
+      committed(19, "TurnCompleted", { runId: run3, turnId: turn3 }),
+    ]);
+    expect(afterProgress.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBeUndefined();
+  });
+
+  it("does not prune earlier superseded runs with completed turns, assistant messages, or active targeted steers", () => {
+    const runWithCompletedTurn = RunId.make(uuid(0xf201));
+    const runWithAssistant = RunId.make(uuid(0xf202));
+    const runWithActiveSteer = RunId.make(uuid(0xf203));
+    const runLatest = RunId.make(uuid(0xf204));
+    const runCurrent = RunId.make(uuid(0xf205));
+    const turnCompletedId = TurnId.make(uuid(0xf211));
+    const turnAssistantId = TurnId.make(uuid(0xf212));
+    const infAssistantId = InferenceId.make(uuid(0xf222));
+
+    const state = reduceCommittedEvents([
+      committed(1, "CommandAdmitted", { command }),
+      committed(2, "CommandStarted", { commandId: COMMAND_ID }),
+      committed(3, "RunStarted", {
+        runId: runWithCompletedTurn,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(4, "TurnStarted", { runId: runWithCompletedTurn, turnId: turnCompletedId }),
+      committed(5, "TurnCompleted", { runId: runWithCompletedTurn, turnId: turnCompletedId }),
+      committed(6, "RunFailed", {
+        runId: runWithCompletedTurn,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      committed(7, "RunStarted", {
+        runId: runWithAssistant,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(8, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: runWithCompletedTurn,
+          replacementRunId: runWithAssistant,
+        },
+      }),
+      committed(9, "TurnStarted", { runId: runWithAssistant, turnId: turnAssistantId }),
+      committed(10, "AssistantMessageCommitted", {
+        messageId: MessageId.make(uuid(0xf230)),
+        runId: runWithAssistant,
+        turnId: turnAssistantId,
+        inferenceId: infAssistantId,
+        promptParts: [Prompt.textPart({ text: "partial progress" })],
+      }),
+      committed(11, "TurnFailed", {
+        runId: runWithAssistant,
+        turnId: turnAssistantId,
+        error: { message: "interrupted", code: "turn.interrupted" },
+      }),
+      committed(12, "RunFailed", {
+        runId: runWithAssistant,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      committed(13, "RunStarted", {
+        runId: runWithActiveSteer,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(14, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: runWithAssistant,
+          replacementRunId: runWithActiveSteer,
+        },
+      }),
+      committed(15, "SteeringMessageQueued", {
+        commandId: STEER_COMMAND_ID,
+        messageId: STEERING_MESSAGE_ID,
+        runId: runWithActiveSteer,
+        content: steerCommand.content,
+      }),
+      committed(16, "RunFailed", {
+        runId: runWithActiveSteer,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      committed(17, "RunStarted", {
+        runId: runLatest,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(18, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: runWithActiveSteer,
+          replacementRunId: runLatest,
+        },
+      }),
+      committed(19, "RunFailed", {
+        runId: runLatest,
+        error: { message: "interrupted", code: "run.interrupted" },
+      }),
+      committed(20, "RunStarted", {
+        runId: runCurrent,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+      committed(21, "RecoveryCompleted", {
+        trigger: "runtime-restart",
+        continuation: {
+          commandId: COMMAND_ID,
+          interruptedRunId: runLatest,
+          replacementRunId: runCurrent,
+        },
+      }),
+    ]);
+
+    expect(state.runs.has(runWithCompletedTurn)).toBe(true);
+    expect(state.runs.has(runWithAssistant)).toBe(true);
+    expect(state.runs.has(runWithActiveSteer)).toBe(true);
+    expect(state.runs.has(runLatest)).toBe(true);
+    expect(state.runs.has(runCurrent)).toBe(true);
+  });
+
+  it("keeps ReducedState checkpoint size bounded (< 50 KiB) across 1,000 consecutive run.interrupted recovery cycles", () => {
+    let seqNo = 1;
+    let currentRun = RunId.make(uuid(0x10000));
+    let state = reduceCommittedEvents([
+      committed(seqNo++, "CommandAdmitted", { command }),
+      committed(seqNo++, "CommandStarted", { commandId: COMMAND_ID }),
+      committed(seqNo++, "UserMessageSubmitted", {
+        commandId: COMMAND_ID,
+        messageId: MESSAGE_ID,
+        disposition: "queue",
+        content: command.content,
+      }),
+      committed(seqNo++, "RunStarted", {
+        runId: currentRun,
+        commandIds: [COMMAND_ID],
+        modelSelection: { provider: "test", modelId: "test-model" },
+      }),
+    ]);
+
+    for (let cycle = 1; cycle <= 1_000; cycle += 1) {
+      const turn = TurnId.make(uuid(0x20000 + cycle));
+      const inference = InferenceId.make(uuid(0x30000 + cycle));
+      const nextRun = RunId.make(uuid(0x10000 + cycle));
+      state = foldReducedState(state, [
+        committed(seqNo++, "TurnStarted", { runId: currentRun, turnId: turn }),
+        committed(seqNo++, "InferenceStarted", {
+          runId: currentRun,
+          turnId: turn,
+          inferenceId: inference,
+        }),
+        committed(seqNo++, "InferenceFailed", {
+          runId: currentRun,
+          turnId: turn,
+          inferenceId: inference,
+          error: {
+            message: "inference interrupted: runtime restarted before lifecycle completed",
+            code: "inference.interrupted",
+          },
+        }),
+        committed(seqNo++, "TurnFailed", {
+          runId: currentRun,
+          turnId: turn,
+          error: {
+            message: "turn interrupted: runtime restarted before lifecycle completed",
+            code: "turn.interrupted",
+            details: { runId: currentRun, turnId: turn, recoverable: true },
+          },
+        }),
+        committed(seqNo++, "RunFailed", {
+          runId: currentRun,
+          error: {
+            message: "run interrupted: runtime restarted before lifecycle completed",
+            code: "run.interrupted",
+            details: { runId: currentRun, recoverable: true },
+          },
+        }),
+        committed(seqNo++, "RunStarted", {
+          runId: nextRun,
+          commandIds: [COMMAND_ID],
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }),
+        committed(seqNo++, "RecoveryCompleted", {
+          trigger: "runtime-restart",
+          continuation: {
+            commandId: COMMAND_ID,
+            interruptedRunId: currentRun,
+            replacementRunId: nextRun,
+          },
+        }),
+      ]);
+      currentRun = nextRun;
+    }
+
+    const serializedBytes = Buffer.byteLength(
+      JSON.stringify(encodeReducedStateCheckpoint(state)),
+      "utf8",
+    );
+    expect(state.runs.size).toBe(2);
+    expect(state.turns.size).toBe(1);
+    expect(state.inferences.size).toBe(1);
+    expect(state.recoveryContinuations.size).toBe(1);
+    expect(state.commands.get(COMMAND_ID)?.consecutiveRecoveries).toBe(1_000);
+    expect(serializedBytes).toBeLessThan(50 * 1024);
   });
 });

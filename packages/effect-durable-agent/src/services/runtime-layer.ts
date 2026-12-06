@@ -54,6 +54,8 @@ export interface EDARuntimeLayerOptions extends EDAMiddlewareOptions {
   readonly compactionExecutorLayer?: Layer.Layer<CompactionExecutor>;
   readonly compactionPolicyLayer?: Layer.Layer<CompactionPolicy>;
   readonly keepAliveLayer?: Layer.Layer<EDAKeepAlive>;
+  /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
+  readonly maxConsecutiveRecoveries?: number;
   readonly modelResolverLayer: Layer.Layer<ModelResolver>;
   readonly promptProjectorLayer?: Layer.Layer<EDAPromptProjector>;
   readonly reducerRegistryLayer?: Layer.Layer<EDAReducerRegistry>;
@@ -80,6 +82,7 @@ export const makeEDARuntimeLayer = ({
   compactionExecutorLayer,
   compactionPolicyLayer,
   keepAliveLayer,
+  maxConsecutiveRecoveries,
   modelResolverLayer,
   promptProjectorLayer,
   reducerRegistryLayer,
@@ -155,7 +158,9 @@ export const makeEDARuntimeLayer = ({
       ),
     ),
   );
-  const State = SessionState.Live.pipe(
+  const State = SessionState.live(
+    maxConsecutiveRecoveries === undefined ? undefined : { maxConsecutiveRecoveries },
+  ).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         Store,

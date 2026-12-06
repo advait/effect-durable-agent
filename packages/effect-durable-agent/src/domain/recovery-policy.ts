@@ -19,6 +19,14 @@ import {
 } from "../types/events";
 import { interpretLegacyAttemptForReduction } from "../types/events/durable";
 
+/** Default consecutive startup-recovery cap before failing a command terminally. */
+export const defaultMaxConsecutiveRecoveries = 5;
+
+export interface SessionRecoveryPolicyOptions {
+  /** Maximum consecutive startup recoveries without forward progress before failing terminally. */
+  readonly maxConsecutiveRecoveries?: number;
+}
+
 export interface SessionRecoveryPlan {
   readonly activeCommands: ReadonlyArray<CommandRecord>;
   readonly activeRuns: ReadonlyArray<RunRecord>;
@@ -33,12 +41,26 @@ export interface SessionRecoveryPlan {
   readonly continuation?: SessionRecoveryContinuation;
   /** The interrupted run already committed its final answer, so recovery only closes it. */
   readonly completion?: SessionRecoveryCompletion;
+  /** The interrupted command reached `maxConsecutiveRecoveries` without forward progress. */
+  readonly exhaustion?: SessionRecoveryExhaustion;
 }
 
 export interface SessionRecoveryContinuation {
   readonly command: CommandRecord;
   readonly run: RunRecord;
   readonly inputMessageIds: ReadonlyArray<MessageId>;
+}
+
+/**
+ * An interrupted command that reached the consecutive startup-recovery limit without real forward
+ * progress (`TurnCompleted` or `ToolCallCompleted`). Its run and command fail terminally with
+ * `run.recovery_exhausted` and its unconsumed inputs are cancelled so no zombie queue entries remain.
+ */
+export interface SessionRecoveryExhaustion {
+  readonly command: CommandRecord;
+  readonly run: RunRecord;
+  readonly inputMessageIds: ReadonlyArray<MessageId>;
+  readonly consecutiveRecoveries: number;
 }
 
 /**
@@ -146,8 +168,11 @@ export const stepRunLastTurn = (
 export const planSessionRecovery = (
   state: ReducedState,
   lastTurn?: RunLastTurn,
+  options?: SessionRecoveryPolicyOptions,
 ): SessionRecoveryPlan => {
   const recoverable = classifyRecoverableWork(state);
+  const maxConsecutiveRecoveries =
+    options?.maxConsecutiveRecoveries ?? defaultMaxConsecutiveRecoveries;
   const pendingCommandsById = new Set(
     state.commandQueues.pendingCommands.map((command) => command.commandId),
   );
@@ -201,6 +226,12 @@ export const planSessionRecovery = (
           continuationRun,
           lastTurn,
         );
+  const consecutiveRecoveries = continuationCommand?.consecutiveRecoveries ?? 0;
+  const isExhausted =
+    continuationCommand !== undefined &&
+    continuationRun !== undefined &&
+    completion === undefined &&
+    consecutiveRecoveries >= maxConsecutiveRecoveries;
   // The inputs the interrupted run selected, including the paused messages a Resume names.
   const sourceMessageIds =
     continuationCommand === undefined
@@ -209,22 +240,35 @@ export const planSessionRecovery = (
           _tag: "Command",
           commandId: continuationCommand.commandId,
         });
-  const eligibleSteerIds =
+  const eligibleSteers =
     continuationRun === undefined
       ? []
-      : state.commandQueues.pendingSteers
-          .filter(
-            (message) =>
-              message.targetRunId === undefined ||
-              message.targetRunId === continuationRun.runId ||
-              continuationRun.commandIds.some(
-                (commandId) =>
-                  state.runs.get(message.targetRunId!)?.commandIds.includes(commandId) === true,
-              ),
-          )
-          .map((message) => message.messageId);
+      : state.commandQueues.pendingSteers.filter(
+          (message) =>
+            message.targetRunId === undefined ||
+            message.targetRunId === continuationRun.runId ||
+            continuationRun.commandIds.some(
+              (commandId) =>
+                state.runs.get(message.targetRunId!)?.commandIds.includes(commandId) === true,
+            ),
+        );
+  const ownedExhaustionSteerIds = eligibleSteers
+    .filter(
+      (message) =>
+        !pendingCommandsById.has(message.commandId) &&
+        !resumeOwnedMessageIds.has(message.messageId),
+    )
+    .map((message) => message.messageId);
+  const eligibleSteerIds = eligibleSteers.map((message) => message.messageId);
   const continuationInputMessageIds =
-    completion === undefined ? Array.from(new Set([...sourceMessageIds, ...eligibleSteerIds])) : [];
+    completion === undefined
+      ? Array.from(
+          new Set([
+            ...sourceMessageIds,
+            ...(isExhausted ? ownedExhaustionSteerIds : eligibleSteerIds),
+          ]),
+        )
+      : [];
   const continuationInputIds = new Set(continuationInputMessageIds);
   const messageIdsToResume = state.commandQueues.pendingSteers
     .filter(
@@ -259,13 +303,22 @@ export const planSessionRecovery = (
     continuationRun === undefined ||
     completion !== undefined
       ? {}
-      : {
-          continuation: {
-            command: continuationCommand,
-            run: continuationRun,
-            inputMessageIds: continuationInputMessageIds,
-          },
-        }),
+      : isExhausted
+        ? {
+            exhaustion: {
+              command: continuationCommand,
+              run: continuationRun,
+              inputMessageIds: continuationInputMessageIds,
+              consecutiveRecoveries,
+            },
+          }
+        : {
+            continuation: {
+              command: continuationCommand,
+              run: continuationRun,
+              inputMessageIds: continuationInputMessageIds,
+            },
+          }),
   };
 };
 
@@ -312,4 +365,5 @@ export const isSessionRecoveryPlanEmpty = (plan: SessionRecoveryPlan): boolean =
   plan.messageIdsToPause.length === 0 &&
   plan.messageIdsToResume.length === 0 &&
   plan.continuation === undefined &&
-  plan.completion === undefined;
+  plan.completion === undefined &&
+  plan.exhaustion === undefined;

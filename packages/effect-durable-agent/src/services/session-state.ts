@@ -370,14 +370,23 @@ export interface SessionStateShape extends SessionEventSink {
   readonly start: (input: SessionRunInput) => Effect.Effect<void, SessionCommandAdmissionError>;
 }
 
+/** Configuration for one live `SessionState` service instance. */
+export interface SessionStateOptions {
+  /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
+  readonly maxConsecutiveRecoveries?: number;
+}
+
 /** Internal authoritative live state and root control loop for one session. */
 export class SessionState extends Context.Service<SessionState, SessionStateShape>()(
   "@effect-durable-agent/SessionState",
 ) {
-  static readonly Live = Layer.effect(
-    SessionState,
-    Effect.suspend(() => makeLiveSessionState),
-  );
+  static readonly live = (options?: SessionStateOptions) =>
+    Layer.effect(
+      SessionState,
+      Effect.suspend(() => makeLiveSessionState(options)),
+    );
+
+  static readonly Live = SessionState.live();
 }
 
 const defaultMaxToolCallsPerRun = NonNegativeInt.make(20);
@@ -429,7 +438,12 @@ const interruptionFailure = (
   });
 
 const startupRecoveryReason = "runtime restarted before lifecycle completed";
-const makeLiveSessionState = Effect.gen(function* () {
+const recoveryExhaustedCode = "run.recovery_exhausted";
+const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionStateOptions) {
+  const recoveryPolicyOptions =
+    options?.maxConsecutiveRecoveries === undefined
+      ? undefined
+      : { maxConsecutiveRecoveries: options.maxConsecutiveRecoveries };
   const store = yield* EDASessionStore;
   const liveBus = yield* LiveEventBus;
   const keepAlive = yield* EDAKeepAlive;
@@ -1542,7 +1556,10 @@ const makeLiveSessionState = Effect.gen(function* () {
   const prepareRunSchedulingRequest = Effect.fnUntraced(function* (work: RunSchedulingWork) {
     // A crash before append leaves a harmless wakeup; the reverse order could strand work.
     yield* schedulingWakeup.setPending(true);
-    return yield* events.runSchedulingRequested({ requestId: yield* ids.makeRunRequestId(), work });
+    return yield* events.runSchedulingRequested({
+      requestId: yield* ids.makeRunRequestId(),
+      work,
+    });
   });
 
   const deferRun = Effect.fnUntraced(function* (work: RunSchedulingWork) {
@@ -2149,6 +2166,8 @@ const makeLiveSessionState = Effect.gen(function* () {
    * finish here are terminal by the time recovery plans its batch; the rest are failed as before.
    */
   const plannedReinvocations = Effect.fnUntraced(function* (reduced: ReducedState) {
+    const plan = planSessionRecovery(reduced, undefined, recoveryPolicyOptions);
+    const exhaustedRunId = plan.exhaustion?.run.runId;
     const calls: Array<{
       readonly seq: SequenceNumber;
       readonly resume: {
@@ -2157,9 +2176,10 @@ const makeLiveSessionState = Effect.gen(function* () {
         readonly firstStartedSeq: SequenceNumber;
       };
     }> = [];
-    for (const tool of planSessionRecovery(reduced).openToolCalls) {
+    for (const tool of plan.openToolCalls) {
       const decision = tool.decision;
       if (decision?._tag !== "Created" || decision.providerExecuted) continue;
+      if (exhaustedRunId !== undefined && decision.runId === exhaustedRunId) continue;
       if (tool.startedSeq === undefined || tool.startedAtMs === undefined) continue;
       const attempt = (tool.attempt ?? 1) + 1;
       if (attempt > maxToolCallAttempts) continue;
@@ -2198,10 +2218,11 @@ const makeLiveSessionState = Effect.gen(function* () {
     reason: string,
     input: SessionRunInput,
   ) {
-    const candidate = planSessionRecovery(reduced).continuation?.run;
+    const initialPlan = planSessionRecovery(reduced, undefined, recoveryPolicyOptions);
+    const candidate = initialPlan.continuation?.run ?? initialPlan.exhaustion?.run;
     const plan =
       candidate === undefined
-        ? planSessionRecovery(reduced)
+        ? initialPlan
         : planSessionRecovery(
             reduced,
             yield* store.eventsAfter(SequenceNumber.make(candidate.startedSeq - 1)).pipe(
@@ -2210,6 +2231,7 @@ const makeLiveSessionState = Effect.gen(function* () {
                 (last, entry) => stepRunLastTurn(candidate.runId, last, entry.event),
               ),
             ),
+            recoveryPolicyOptions,
           );
     input = {
       ...input,
@@ -2227,6 +2249,7 @@ const makeLiveSessionState = Effect.gen(function* () {
       "eda.recovery.messages_to_pause": plan.messageIdsToPause.length,
       "eda.recovery.messages_to_resume": plan.messageIdsToResume.length,
       "eda.recovery.completed_answered_run": plan.completion !== undefined,
+      "eda.recovery.exhausted": plan.exhaustion !== undefined,
     });
     const recoveryEvents: Array<DurableEventEnvelope> = [];
 
@@ -2259,6 +2282,7 @@ const makeLiveSessionState = Effect.gen(function* () {
         request.requestedRunId === undefined ? [] : [request.requestedRunId],
       ),
     );
+    const exhaustedRunId = plan.exhaustion?.run.runId;
     for (const turn of plan.activeTurns) {
       recoveryEvents.push(
         yield* events.turnFailed({
@@ -2268,7 +2292,7 @@ const makeLiveSessionState = Effect.gen(function* () {
             "turn",
             reason,
             { runId: turn.runId, turnId: turn.turnId },
-            !stoppedRunIds.has(turn.runId),
+            !stoppedRunIds.has(turn.runId) && turn.runId !== exhaustedRunId,
           ),
         }),
       );
@@ -2277,12 +2301,24 @@ const makeLiveSessionState = Effect.gen(function* () {
       recoveryEvents.push(
         yield* events.runFailed({
           runId: run.runId,
-          error: interruptionFailure(
-            "run",
-            reason,
-            { runId: run.runId },
-            !stoppedRunIds.has(run.runId),
-          ),
+          error:
+            plan.exhaustion !== undefined && run.runId === exhaustedRunId
+              ? FailurePayload.make({
+                  message: `run recovery exhausted after ${plan.exhaustion.consecutiveRecoveries} consecutive restarts: ${reason}`,
+                  code: recoveryExhaustedCode,
+                  details: {
+                    runId: run.runId,
+                    reason,
+                    recoverable: false,
+                    consecutiveRecoveries: plan.exhaustion.consecutiveRecoveries,
+                  },
+                })
+              : interruptionFailure(
+                  "run",
+                  reason,
+                  { runId: run.runId },
+                  !stoppedRunIds.has(run.runId),
+                ),
         }),
       );
     }
@@ -2300,6 +2336,47 @@ const makeLiveSessionState = Effect.gen(function* () {
         continue;
       }
       if (command.commandId === plan.continuation?.command.commandId) {
+        continue;
+      }
+      if (
+        plan.exhaustion !== undefined &&
+        command.commandId === plan.exhaustion.command.commandId
+      ) {
+        for (const messageId of plan.exhaustion.inputMessageIds) {
+          const message = reduced.messages.get(messageId);
+          if (message?._tag === "Steering") {
+            recoveryEvents.push(
+              yield* events.steeringMessageCancelled({
+                messageId,
+                runId: message.runId,
+                reason: recoveryExhaustedCode,
+              }),
+            );
+          } else if (message?._tag === "User") {
+            recoveryEvents.push(
+              yield* events.userMessageCancelled({
+                messageId,
+                commandId: command.commandId,
+                reason: "user-cancel",
+              }),
+            );
+          }
+        }
+        recoveryEvents.push(
+          yield* events.commandFailed({
+            commandId: command.commandId,
+            error: FailurePayload.make({
+              message: `command failed after ${plan.exhaustion.consecutiveRecoveries} consecutive startup recoveries: ${reason}`,
+              code: recoveryExhaustedCode,
+              details: {
+                runId: plan.exhaustion.run.runId,
+                reason,
+                recoverable: false,
+                consecutiveRecoveries: plan.exhaustion.consecutiveRecoveries,
+              },
+            }),
+          }),
+        );
         continue;
       }
       recoveryEvents.push(yield* events.commandCancelled({ commandId: command.commandId, reason }));
@@ -2474,7 +2551,12 @@ const makeLiveSessionState = Effect.gen(function* () {
       const committed =
         recoveryEvents.length === 0 ? [] : yield* appendDurableBatch(recoveryEvents);
       if (resolution?._tag === "Deferred") yield* forkSchedulingDelivery();
-      const nextPlan = planSessionRecovery(yield* currentReduced());
+      const nextPlan = planSessionRecovery(
+        yield* currentReduced(),
+        undefined,
+        recoveryPolicyOptions,
+      );
+      const nextFollowUp = nextPlan.continuation ?? nextPlan.exhaustion;
       const reachedFixedPoint =
         plan.continuation === undefined || continuationRunId === undefined
           ? isSessionRecoveryPlanEmpty(nextPlan)
@@ -2489,9 +2571,8 @@ const makeLiveSessionState = Effect.gen(function* () {
             nextPlan.openCompactions.length === 0 &&
             nextPlan.messageIdsToPause.length === 0 &&
             nextPlan.messageIdsToResume.length === 0 &&
-            nextPlan.continuation?.inputMessageIds.length ===
-              plan.continuation.inputMessageIds.length &&
-            nextPlan.continuation.inputMessageIds.every((messageId) =>
+            nextFollowUp?.inputMessageIds.length === plan.continuation.inputMessageIds.length &&
+            nextFollowUp.inputMessageIds.every((messageId) =>
               plan.continuation?.inputMessageIds.includes(messageId),
             );
       if (!reachedFixedPoint) {
@@ -2702,7 +2783,10 @@ const makeLiveSessionState = Effect.gen(function* () {
           } satisfies SessionCommandResult;
         }),
       onFailure: (error) => events.commandFailed({ commandId: controlCommandId, error }),
-      onInterrupt: events.commandCancelled({ commandId: controlCommandId, reason: "interrupted" }),
+      onInterrupt: events.commandCancelled({
+        commandId: controlCommandId,
+        reason: "interrupted",
+      }),
     });
     return guarded.value;
   });
@@ -2762,7 +2846,10 @@ const makeLiveSessionState = Effect.gen(function* () {
           } satisfies SessionCommandResult;
         }),
       onFailure: (error) => events.commandFailed({ commandId: controlCommandId, error }),
-      onInterrupt: events.commandCancelled({ commandId: controlCommandId, reason: "interrupted" }),
+      onInterrupt: events.commandCancelled({
+        commandId: controlCommandId,
+        reason: "interrupted",
+      }),
     });
     return guarded.value;
   });

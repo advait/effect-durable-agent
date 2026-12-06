@@ -376,7 +376,7 @@ describe("EDASessionController", () => {
     try {
       expect(await controller.migrateAndCheckpoint({ sessionId })).toMatchObject({
         status: "empty",
-        schemaVersion: 5,
+        schemaVersion: 6,
         headSeq: 0,
         checkpointsWritten: 0,
       });
@@ -389,11 +389,11 @@ describe("EDASessionController", () => {
       });
       await Effect.runPromise(store.append({ entries: [{ event: admission }] }));
       storage.db.exec(
-        "DROP TABLE _eda_event_keys; DROP TABLE _eda_event_payload_chunks; DELETE FROM _eda_schema_migrations WHERE id=5",
+        "DROP TABLE _eda_event_keys; DROP TABLE _eda_event_payload_chunks; DROP TABLE _eda_reducer_checkpoint_chunks; DELETE FROM _eda_schema_migrations WHERE id >= 5",
       );
       expect(await controller.migrateAndCheckpoint({ sessionId })).toMatchObject({
         status: "migrated",
-        schemaVersion: 5,
+        schemaVersion: 6,
         headSeq: 1,
         checkpointsWritten: 2,
       });
@@ -632,8 +632,8 @@ describe("EDASessionController", () => {
     await Effect.runPromise(EDASessionController.migrate(storage));
     await Effect.runPromise(EDASessionController.migrate(storage));
 
-    expect(storage.appliedMigrations).toEqual([1, 2, 3, 4, 5]);
-    expect(storage.migrationInsertCount).toBe(5);
+    expect(storage.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(storage.migrationInsertCount).toBe(6);
     expect(storage.createdReducerCheckpointTable).toBe(true);
   });
 
@@ -1915,6 +1915,14 @@ class FakeDurableObjectStorage implements EDASessionDurableObjectStorage {
       return cursor<Row>(
         this.reducerCheckpoints.filter((row) => row.reducer_name === reducerName) as Array<Row>,
       );
+    }
+
+    if (
+      normalized.startsWith("DELETE FROM _EDA_REDUCER_CHECKPOINT_CHUNKS") ||
+      normalized.startsWith("INSERT INTO _EDA_REDUCER_CHECKPOINT_CHUNKS") ||
+      normalized.includes("FROM _EDA_REDUCER_CHECKPOINT_CHUNKS")
+    ) {
+      return cursor<Row>([]);
     }
 
     throw new Error(`Unsupported fake SQL query: ${query}`);

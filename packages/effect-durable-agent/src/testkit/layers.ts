@@ -224,6 +224,8 @@ export interface EdaTestLayerOptions extends EDAMiddlewareOptions {
   readonly sinks?: ReadonlyArray<EDASink>;
   /** Host publication observer, such as a WebSocket connection manager. */
   readonly sessionEventObserverLayer?: Layer.Layer<SessionEventObserver>;
+  /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
+  readonly maxConsecutiveRecoveries?: number;
 }
 
 /**
@@ -333,7 +335,11 @@ export const makeEdaTestLayer = (options: EdaTestLayerOptions) => {
       ),
     ),
   );
-  const State = SessionState.Live.pipe(
+  const State = SessionState.live(
+    options.maxConsecutiveRecoveries === undefined
+      ? undefined
+      : { maxConsecutiveRecoveries: options.maxConsecutiveRecoveries },
+  ).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         Store,

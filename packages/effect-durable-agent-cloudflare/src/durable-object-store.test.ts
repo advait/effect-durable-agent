@@ -89,6 +89,7 @@ import {
 } from "effect-durable-agent/domain/reduced-state";
 import {
   durableObjectEventLogicalCapBytes,
+  durableObjectReducerCheckpointChunksSchemaVersion,
   durableObjectSerializedJsonHardCapBytes,
   DurableObjectSessionStore,
   readDurableObjectCommittedEvent,
@@ -1003,7 +1004,7 @@ describe("EDASessionStore", () => {
           );
           yield* appendMany(store, [created, ...padding, started, completed]);
           storage.db.exec(
-            "DROP TABLE _eda_event_keys; DROP TABLE _eda_event_payload_chunks; DELETE FROM _eda_schema_migrations WHERE id=5",
+            "DROP TABLE _eda_event_keys; DROP TABLE _eda_event_payload_chunks; DROP TABLE _eda_reducer_checkpoint_chunks; DELETE FROM _eda_schema_migrations WHERE id >= 5",
           );
           yield* DurableObjectSessionStore.migrate(storage);
           yield* DurableObjectSessionStore.migrate(storage);
@@ -1191,7 +1192,7 @@ describe("EDASessionStore", () => {
     expect(result.migratedRows).toEqual(
       result.schema3Rows.map((row) => ({ ...row, keyIsNull: true })),
     );
-    expect(result.version).toBe(5);
+    expect(result.version).toBe(6);
     expect(result.repeatSeq).toBe(5);
     expect(result.log.slice(3)).toEqual([
       [EVENT_ID_C, 1, undefined],
@@ -1229,8 +1230,8 @@ describe("EDASessionStore", () => {
     const head = Effect.runSync(program);
 
     expect(head).toBe(1);
-    expect(fakeSql.appliedMigrations).toEqual([1, 2, 3, 4, 5]);
-    expect(fakeSql.migrationInsertCount).toBe(5);
+    expect(fakeSql.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(fakeSql.migrationInsertCount).toBe(6);
   });
 
   it("pages DurableObjectSessionStore event replay through bounded SQL reads", () => {
@@ -1368,6 +1369,152 @@ describe("EDASessionStore", () => {
     ]);
   });
 
+  it("chunks >1 MiB reducer checkpoints across SQLite rows, cleans up stale chunks on shrink, rejects corrupt chunks, and keeps single-row writes atomic", async () => {
+    const source = new SqliteDurableObjectStorage();
+    const target = new SqliteDurableObjectStorage();
+    const sessionId = SESSION_ID_TYPED;
+    const multibyteText = "🙂".repeat(450_000) + "\uFEFF"; // ~1.8 MB UTF-8
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const store = yield* DurableObjectSessionStore.make({ sessionId, storage: source });
+          expect(yield* store.schemaVersion()).toBe(
+            durableObjectReducerCheckpointChunksSchemaVersion,
+          );
+
+          // Simulate upgrading a schema-5 database to schema-6
+          source.db.exec(
+            "DROP TABLE _eda_reducer_checkpoint_chunks; DELETE FROM _eda_schema_migrations WHERE id = 6",
+          );
+          yield* DurableObjectSessionStore.migrate(source);
+          yield* DurableObjectSessionStore.migrate(source);
+          expect(yield* store.schemaVersion()).toBe(6);
+
+          // 1. Round-trip >1 MiB multibyte UTF-8 + BOM payload through chunks
+          yield* store.saveReducerCheckpoint({
+            name: "gia.large-state",
+            schemaVersion: 1,
+            throughSeq: SequenceNumber.make(10),
+            payload: { text: multibyteText },
+            updatedAtMs: 1_715_000_000_010,
+          });
+          expect(
+            source.rows<{ n: number }>(
+              "SELECT length(CAST(chunk_text AS BLOB)) AS n FROM _eda_reducer_checkpoint_chunks WHERE reducer_name = 'gia.large-state' ORDER BY chunk_index",
+            ).length,
+          ).toBeGreaterThanOrEqual(2);
+          expect(
+            source.rows<{ fits: number }>(
+              "SELECT max(length(CAST(chunk_text AS BLOB))) <= 1000000 AS fits FROM _eda_reducer_checkpoint_chunks WHERE reducer_name = 'gia.large-state'",
+            ),
+          ).toEqual([{ fits: 1 }]);
+          const loadedLarge = yield* store.loadReducerCheckpoint("gia.large-state");
+          expect(loadedLarge).toEqual({
+            name: "gia.large-state",
+            schemaVersion: 1,
+            throughSeq: SequenceNumber.make(10),
+            payload: { text: multibyteText },
+            updatedAtMs: 1_715_000_000_010,
+          });
+
+          // Snapshot/restore preserves WITHOUT ROWID chunk table
+          restoreDurableObjectSqliteSnapshot(target, exportDurableObjectSqliteSnapshot(source));
+          const restored = yield* DurableObjectSessionStore.make({ sessionId, storage: target });
+          expect(yield* restored.loadReducerCheckpoint("gia.large-state")).toEqual(loadedLarge);
+
+          // 2. Single-row saveReducerCheckpoint is atomic via transactionSync: a failing chunk insert rolls back the header row too
+          const failingStorage: DurableObjectSessionStorage = {
+            transactionSync: (closure) => source.transactionSync(closure),
+            sql: {
+              exec: <Row = Record<string, unknown>>(
+                query: string,
+                ...bindings: ReadonlyArray<unknown>
+              ) => {
+                if (
+                  query.includes("INSERT INTO _eda_reducer_checkpoint_chunks") &&
+                  bindings[1] === 1
+                ) {
+                  throw new Error("injected chunk write failure");
+                }
+                return source.sql.exec<Row>(query, ...bindings);
+              },
+            },
+          };
+          const failingStore = yield* DurableObjectSessionStore.make({
+            sessionId,
+            storage: failingStorage,
+          });
+          const failedSingleSave = yield* Effect.exit(
+            failingStore.saveReducerCheckpoint({
+              name: "gia.large-state",
+              schemaVersion: 2,
+              throughSeq: SequenceNumber.make(11),
+              payload: { text: "z".repeat(1_500_000) },
+              updatedAtMs: 1_715_000_000_011,
+            }),
+          );
+          expectFailure(failedSingleSave, "injected chunk write failure");
+          expect(yield* store.loadReducerCheckpoint("gia.large-state")).toEqual(loadedLarge);
+
+          // 3. Shrinking back to inline (<= 1 MiB) deletes all stale chunks (0 orphans)
+          yield* store.saveReducerCheckpoint({
+            name: "gia.large-state",
+            schemaVersion: 1,
+            throughSeq: SequenceNumber.make(12),
+            payload: { compact: true },
+            updatedAtMs: 1_715_000_000_012,
+          });
+          expect(
+            source.rows<{ count: number }>(
+              "SELECT COUNT(*) AS count FROM _eda_reducer_checkpoint_chunks WHERE reducer_name = 'gia.large-state'",
+            ),
+          ).toEqual([{ count: 0 }]);
+          expect(yield* store.loadReducerCheckpoint("gia.large-state")).toEqual({
+            name: "gia.large-state",
+            schemaVersion: 1,
+            throughSeq: SequenceNumber.make(12),
+            payload: { compact: true },
+            updatedAtMs: 1_715_000_000_012,
+          });
+
+          // 4. Missing or non-contiguous chunk rows fail loudly on load
+          yield* store.saveReducerCheckpoint({
+            name: "gia.corrupt-missing",
+            schemaVersion: 1,
+            throughSeq: SequenceNumber.make(13),
+            payload: { text: "a".repeat(1_200_000) },
+            updatedAtMs: 1_715_000_000_013,
+          });
+          source.db.exec(
+            "DELETE FROM _eda_reducer_checkpoint_chunks WHERE reducer_name = 'gia.corrupt-missing' AND chunk_index = 1",
+          );
+          expectFailure(
+            yield* Effect.exit(store.loadReducerCheckpoint("gia.corrupt-missing")),
+            "Incomplete reducer checkpoint payload for gia.corrupt-missing",
+          );
+
+          yield* store.saveReducerCheckpoint({
+            name: "gia.corrupt-gap",
+            schemaVersion: 1,
+            throughSeq: SequenceNumber.make(14),
+            payload: { text: "b".repeat(1_200_000) },
+            updatedAtMs: 1_715_000_000_014,
+          });
+          source.db.exec(
+            "UPDATE _eda_reducer_checkpoint_chunks SET chunk_index = 2 WHERE reducer_name = 'gia.corrupt-gap' AND chunk_index = 1",
+          );
+          expectFailure(
+            yield* Effect.exit(store.loadReducerCheckpoint("gia.corrupt-gap")),
+            "Incomplete reducer checkpoint payload for gia.corrupt-gap",
+          );
+        }),
+      );
+    } finally {
+      source.db.close();
+      target.db.close();
+    }
+  });
+
   it("rolls back Durable Object reducer checkpoint batches when one row fails", () => {
     const fakeSql = makeFakeDurableObjectSql();
 
@@ -1406,7 +1553,7 @@ describe("EDASessionStore", () => {
               name: "app.beta",
               schemaVersion: 1,
               throughSeq: SequenceNumber.make(2),
-              payload: { value: "x".repeat(durableObjectSerializedJsonHardCapBytes) },
+              payload: { value: "x".repeat(durableObjectEventLogicalCapBytes) },
               updatedAtMs: 1_715_000_000_001,
             },
           ]),
@@ -2539,6 +2686,12 @@ interface FakeReducerCheckpointRow {
   readonly updated_at_ms: number;
 }
 
+interface FakeReducerCheckpointChunkRow {
+  readonly reducer_name: string;
+  readonly chunk_index: number;
+  readonly chunk_text: string;
+}
+
 const makeFakeDurableObjectSql = () => {
   let migrations = new Set<number>();
   let rows: Array<FakeEventRow> = [];
@@ -2547,6 +2700,7 @@ const makeFakeDurableObjectSql = () => {
   let messages: Array<FakeMessageRow> = [];
   let summaries: Array<FakeSummaryRow> = [];
   let reducerCheckpoints: Array<FakeReducerCheckpointRow> = [];
+  let reducerCheckpointChunks: Array<FakeReducerCheckpointChunkRow> = [];
   let migrationInsertCount = 0;
   let eventReplayQueries: Array<{
     readonly afterSeq: number;
@@ -2876,6 +3030,37 @@ const makeFakeDurableObjectSql = () => {
         );
       }
 
+      if (normalized.startsWith("DELETE FROM _EDA_REDUCER_CHECKPOINT_CHUNKS")) {
+        const [reducerName] = bindings;
+        reducerCheckpointChunks = reducerCheckpointChunks.filter(
+          (row) => row.reducer_name !== String(reducerName),
+        );
+        return cursor<Row>([]);
+      }
+
+      if (normalized.startsWith("INSERT INTO _EDA_REDUCER_CHECKPOINT_CHUNKS")) {
+        const [reducerName, chunkIndex, chunkText] = bindings;
+        reducerCheckpointChunks.push({
+          reducer_name: String(reducerName),
+          chunk_index: Number(chunkIndex),
+          chunk_text: String(chunkText),
+        });
+        return cursor<Row>([]);
+      }
+
+      if (
+        normalized.includes(
+          "SELECT CHUNK_INDEX, CHUNK_TEXT FROM _EDA_REDUCER_CHECKPOINT_CHUNKS WHERE REDUCER_NAME = ?",
+        )
+      ) {
+        const [reducerName] = bindings;
+        return cursor<Row>(
+          reducerCheckpointChunks
+            .filter((row) => row.reducer_name === String(reducerName))
+            .sort((a, b) => a.chunk_index - b.chunk_index) as Array<Row>,
+        );
+      }
+
       throw new Error(`Unsupported fake SQL query: ${query}`);
     },
   };
@@ -2889,6 +3074,7 @@ const makeFakeDurableObjectSql = () => {
       const messageSnapshot = messages.map((row) => ({ ...row }));
       const summarySnapshot = summaries.map((row) => ({ ...row }));
       const reducerCheckpointSnapshot = reducerCheckpoints.map((row) => ({ ...row }));
+      const reducerCheckpointChunkSnapshot = reducerCheckpointChunks.map((row) => ({ ...row }));
       const migrationSnapshot = new Set(migrations);
       const migrationInsertCountSnapshot = migrationInsertCount;
       try {
@@ -2900,6 +3086,7 @@ const makeFakeDurableObjectSql = () => {
         messages = messageSnapshot;
         summaries = summarySnapshot;
         reducerCheckpoints = reducerCheckpointSnapshot;
+        reducerCheckpointChunks = reducerCheckpointChunkSnapshot;
         migrations = migrationSnapshot;
         migrationInsertCount = migrationInsertCountSnapshot;
         throw error;

@@ -198,6 +198,7 @@ export const CommandRecordSchema = Schema.Struct({
   admissionTrace: Schema.optionalKey(EDAEventTrace),
   command: Schema.optionalKey(EDACommand),
   commandId: CommandId,
+  consecutiveRecoveries: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   startedSeq: Schema.optionalKey(SequenceNumber),
   terminal: Schema.optionalKey(CommandTerminalSchema),
 });

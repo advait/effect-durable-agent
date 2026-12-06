@@ -3,9 +3,21 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { PendingUserMessage } from "./command-queues";
 import { initialReducedState, type MessageRecord } from "./reduced-state";
-import { isSessionRecoveryPlanEmpty, planSessionRecovery } from "./recovery-policy";
+import {
+  defaultMaxConsecutiveRecoveries,
+  isSessionRecoveryPlanEmpty,
+  planSessionRecovery,
+} from "./recovery-policy";
 import { ResumePendingMessagesCommand, SubmitMessageCommand } from "../types/commands";
-import { CommandId, CompactionId, MessageId, RunId, SequenceNumber, TurnId } from "../types/core";
+import {
+  CommandId,
+  CompactionId,
+  InferenceId,
+  MessageId,
+  RunId,
+  SequenceNumber,
+  TurnId,
+} from "../types/core";
 import { makeEDARunTrace } from "../types/tracing";
 
 const commandId = CommandId.make("018f6bd5-2f2a-7b1e-8f1a-1f2e3d4c5b6a");
@@ -284,5 +296,180 @@ describe("planSessionRecovery", () => {
       stopRequests: new Map([[commandId, { commandId, requestedSeq: seq(2) }]]),
     });
     expect(terminal.pendingStopRequests).toEqual([]);
+  });
+
+  it("continues recovery up to maxConsecutiveRecoveries - 1 and exhausts at maxConsecutiveRecoveries", () => {
+    const command = new SubmitMessageCommand({
+      commandId,
+      disposition: "queue",
+      content: [Prompt.textPart({ text: "queue" })],
+    });
+    const makeState = (consecutiveRecoveries: number) => ({
+      ...initialReducedState,
+      commands: new Map([
+        [commandId, { commandId, command, startedSeq: seq(2), consecutiveRecoveries }],
+      ]),
+      runs: new Map([
+        [
+          runId,
+          {
+            runId,
+            commandIds: [commandId],
+            startedSeq: seq(3),
+            trace: makeEDARunTrace(),
+          },
+        ],
+      ]),
+      messages: new Map([userRecord(queued)]),
+      commandQueues: {
+        ...initialReducedState.commandQueues,
+        active: { commandId, runId },
+        pendingQueue: [queued],
+      },
+    });
+
+    const belowLimit = planSessionRecovery(makeState(defaultMaxConsecutiveRecoveries - 1));
+    expect(belowLimit.continuation).toMatchObject({
+      command: { commandId },
+      run: { runId },
+      inputMessageIds: [queuedMessageId],
+    });
+    expect(belowLimit.exhaustion).toBeUndefined();
+
+    const atLimit = planSessionRecovery(makeState(defaultMaxConsecutiveRecoveries));
+    expect(atLimit.continuation).toBeUndefined();
+    expect(atLimit.exhaustion).toMatchObject({
+      command: { commandId },
+      run: { runId },
+      inputMessageIds: [queuedMessageId],
+      consecutiveRecoveries: defaultMaxConsecutiveRecoveries,
+    });
+    expect(atLimit.messageIdsToResume).toEqual([]);
+    expect(isSessionRecoveryPlanEmpty(atLimit)).toBe(false);
+
+    const customLimit = planSessionRecovery(makeState(2), undefined, {
+      maxConsecutiveRecoveries: 2,
+    });
+    expect(customLimit.continuation).toBeUndefined();
+    expect(customLimit.exhaustion).toMatchObject({
+      command: { commandId },
+      run: { runId },
+      consecutiveRecoveries: 2,
+    });
+  });
+
+  it("cancels owned steers on exhaustion while leaving unrelated pending commands untouched", () => {
+    const unrelatedCommandId = CommandId.make("018f6bd5-2f2a-7b1e-8f1d-1f2e3d4c5b6a");
+    const unrelatedSteerId = MessageId.make("018f6bd5-2f2a-7b1e-8f2c-1f2e3d4c5b6a");
+    const command = new SubmitMessageCommand({
+      commandId,
+      disposition: "queue",
+      content: [Prompt.textPart({ text: "queue" })],
+    });
+    const unrelatedSteerCommand = new SubmitMessageCommand({
+      commandId: unrelatedCommandId,
+      disposition: "steer",
+      content: [Prompt.textPart({ text: "unrelated pending steer" })],
+    });
+    const ownedSteer: PendingUserMessage = {
+      ...steer,
+      commandId: resumeCommandId, // already completed command (not in pendingCommands)
+    };
+    const unrelatedSteer: PendingUserMessage = {
+      ...steer,
+      messageId: unrelatedSteerId,
+      commandId: unrelatedCommandId,
+      submittedSeq: seq(5),
+      effectiveSeq: seq(5),
+    };
+
+    const plan = planSessionRecovery(
+      {
+        ...initialReducedState,
+        commands: new Map([
+          [commandId, { commandId, command, startedSeq: seq(2), consecutiveRecoveries: 3 }],
+          [
+            unrelatedCommandId,
+            { commandId: unrelatedCommandId, command: unrelatedSteerCommand, admittedSeq: seq(5) },
+          ],
+        ]),
+        runs: new Map([
+          [
+            runId,
+            {
+              runId,
+              commandIds: [commandId],
+              startedSeq: seq(3),
+              trace: makeEDARunTrace(),
+            },
+          ],
+        ]),
+        messages: new Map([userRecord(queued), userRecord(ownedSteer), userRecord(unrelatedSteer)]),
+        commandQueues: {
+          ...initialReducedState.commandQueues,
+          active: { commandId, runId },
+          pendingCommands: [
+            {
+              commandId: unrelatedCommandId,
+              command: unrelatedSteerCommand,
+              admittedSeq: seq(5),
+            },
+          ],
+          pendingQueue: [queued],
+          pendingSteers: [ownedSteer, unrelatedSteer],
+        },
+      },
+      undefined,
+      { maxConsecutiveRecoveries: 3 },
+    );
+
+    expect(plan.continuation).toBeUndefined();
+    expect(plan.exhaustion?.inputMessageIds).toEqual([queuedMessageId, messageId]);
+    expect(plan.messageIdsToResume).toEqual([]);
+  });
+
+  it("prefers answered-run completion over recovery exhaustion at the limit", () => {
+    const command = new SubmitMessageCommand({
+      commandId,
+      disposition: "queue",
+      content: [Prompt.textPart({ text: "queue" })],
+    });
+    const plan = planSessionRecovery(
+      {
+        ...initialReducedState,
+        commands: new Map([
+          [commandId, { commandId, command, startedSeq: seq(2), consecutiveRecoveries: 5 }],
+        ]),
+        runs: new Map([
+          [
+            runId,
+            {
+              runId,
+              commandIds: [commandId],
+              startedSeq: seq(3),
+              trace: makeEDARunTrace(),
+            },
+          ],
+        ]),
+        commandQueues: {
+          ...initialReducedState.commandQueues,
+          active: { commandId, runId },
+        },
+      },
+      {
+        runId,
+        turnId,
+        inference: {
+          inferenceId: InferenceId.make("018f6bd5-2f2a-7b1e-bf2a-1f2e3d4c5b6a"),
+          completed: true,
+        },
+        toolDecisions: 0,
+      },
+      { maxConsecutiveRecoveries: 5 },
+    );
+
+    expect(plan.completion).toMatchObject({ command: { commandId }, run: { runId } });
+    expect(plan.exhaustion).toBeUndefined();
+    expect(plan.continuation).toBeUndefined();
   });
 });
