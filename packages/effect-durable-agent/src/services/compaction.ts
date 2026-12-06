@@ -414,21 +414,29 @@ const makeLiveCompactionRunner = Effect.gen(function* () {
       { event: started },
     ]);
 
-    const model = yield* models.resolve(input.state.modelSelection);
+    const normalizedSelection =
+      input.state.modelSelection === undefined
+        ? undefined
+        : (models.normalizeSelection?.(input.state.modelSelection) ?? input.state.modelSelection);
+    const normalizedState =
+      normalizedSelection === input.state.modelSelection
+        ? input.state
+        : { ...input.state, modelSelection: normalizedSelection };
+    const model = yield* models.resolve(normalizedSelection);
     const projected = yield* buildEDAPrompt(promptProjector, {
       sessionId: session.sessionId,
-      state: projectionStateThrough(input.state, plan.sourceToSeq),
+      state: projectionStateThrough(normalizedState, plan.sourceToSeq),
       reducerStates: input.reducerStates,
       context: input.context,
     });
-    const prompt = models.preparePrompt?.(input.state.modelSelection, projected) ?? projected;
+    const prompt = models.preparePrompt?.(normalizedSelection, projected) ?? projected;
     const toolkit = yield* toolRegistry.getModelToolkit();
     const output = yield* keepAlive
       .withActiveWork(
         `compaction:${compactionId}`,
         executor.execute({
           plan,
-          state: input.state,
+          state: normalizedState,
           context: input.context,
           model,
           prompt,
@@ -440,9 +448,7 @@ const makeLiveCompactionRunner = Effect.gen(function* () {
           Effect.gen(function* () {
             const failed = yield* events.compactionFailed({
               compactionId,
-              ...(input.state.modelSelection === undefined
-                ? {}
-                : { modelSelection: input.state.modelSelection }),
+              ...(normalizedSelection === undefined ? {} : { modelSelection: normalizedSelection }),
               ...(error.usage === undefined ? {} : { usage: error.usage }),
               error: FailurePayload.make({ message: error.message }),
             });
@@ -488,9 +494,7 @@ const makeLiveCompactionRunner = Effect.gen(function* () {
     });
     const completed = yield* events.compactionCompleted({
       compactionId,
-      ...(input.state.modelSelection === undefined
-        ? {}
-        : { modelSelection: input.state.modelSelection }),
+      ...(normalizedSelection === undefined ? {} : { modelSelection: normalizedSelection }),
       ...(output.output.usage === undefined ? {} : { usage: output.output.usage }),
     });
     const committed = yield* input.appendDurableEntries([

@@ -21,4 +21,5 @@ export const generateTextOfferingTools = (
         prompt,
         toolkit,
         disableToolCallResolution: true,
+        toolCallValidation: "deferred",
       } as never)) as Effect.Effect<LanguageModel.GenerateTextResponse<{}>, AiError.AiError>;

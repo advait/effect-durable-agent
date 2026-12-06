@@ -79,7 +79,7 @@ export interface InferenceState extends InferenceIdentity {
 /** Effectful shell's validation result for a final provider tool-call part. */
 export type ToolValidation =
   | { readonly _tag: "ValidToolParams"; readonly params: unknown }
-  | { readonly _tag: "UnknownTool" }
+  | { readonly _tag: "UnknownTool"; readonly availableTools?: ReadonlyArray<string> }
   | { readonly _tag: "InvalidToolParams"; readonly message: string };
 
 /** Non-delta stream boundaries that currently affect ordering/tracing but not state. */
@@ -372,8 +372,17 @@ const makeToolCallDecision = (
   switch (input.validation._tag) {
     case "ValidToolParams":
       return { ...fields, _tag: "ToolCallCreatedDecision", params: input.validation.params };
-    case "UnknownTool":
-      return rejectToolCall(fields, "unknown-tool", `Unknown tool: ${input.toolName}`);
+    case "UnknownTool": {
+      const available =
+        input.validation.availableTools !== undefined && input.validation.availableTools.length > 0
+          ? [...input.validation.availableTools].sort().join(", ")
+          : undefined;
+      const message =
+        available === undefined
+          ? `Unknown tool: ${input.toolName}`
+          : `Unknown tool: ${input.toolName}. Available tools: ${available}`;
+      return rejectToolCall(fields, "unknown-tool", message);
+    }
     case "InvalidToolParams":
       return rejectToolCall(fields, "invalid-params", input.validation.message);
     default:
@@ -381,12 +390,16 @@ const makeToolCallDecision = (
   }
 };
 
+const isPlainObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 const rejectToolCall = (
   fields: ToolDecisionFields,
   reason: ToolCallRejectedDecision["reason"],
   message: string,
 ): ToolCallRejectedDecision => ({
   ...fields,
+  params: isPlainObject(fields.params) ? fields.params : {},
   _tag: "ToolCallRejectedDecision",
   reason,
   error: { message },

@@ -4,25 +4,43 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as AiError from "effect/ai/AiError";
 import * as Prompt from "effect/ai/Prompt";
 import * as Response from "effect/ai/Response";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import { ModelResolver } from "./model-resolver";
-import { SessionConfiguredEvent, type ModelSelectionPayload } from "../types/events";
+import {
+  CompactionExecutor,
+  CompactionOutput,
+  CompactionPlan,
+  CompactionPolicy,
+} from "./compaction";
+import { CompactionExecutorId, CompactionPolicyId } from "../domain/context-projection";
+import {
+  RunStartedEvent,
+  SessionConfiguredEvent,
+  UserMessageCommittedEvent,
+  AssistantMessageCommittedEvent,
+  type ModelSelectionPayload,
+} from "../types/events";
+import { makeRootEDAEventTrace } from "../types/tracing";
 import * as Tool from "effect/ai/Tool";
 import { describe, expect, it } from "vite-plus/test";
-import { durableMessageTranscript } from "../domain/message-transcript";
+import { contextProjectionPrompt, durableMessageTranscript } from "../domain/message-transcript";
 import { makeMethods } from "@effect/vitest";
 
 import { SubmitMessageCommand } from "../types/commands";
 import {
   CommandId,
   EventId,
+  InferenceId,
+  MessageId,
   Position,
   RunId,
   SequenceNumber,
   SessionId,
   SubSequenceNumber,
+  TurnId,
 } from "../types/core";
 import {
   EventType,
@@ -414,6 +432,15 @@ describe("EDARuntime", () => {
       }),
       Response.makePart("finish", { reason: "tool-calls", usage: usage(), response: undefined }),
     );
+    const thirdRejectedStream = Stream.make(
+      Response.makePart("tool-call", {
+        id: "bad-tool-3",
+        name: "missing",
+        params: {},
+        providerExecuted: false,
+      }),
+      Response.makePart("finish", { reason: "tool-calls", usage: usage(), response: undefined }),
+    );
     const program = Effect.scoped(
       Effect.gen(function* () {
         const runtime = yield* EDARuntime;
@@ -432,7 +459,7 @@ describe("EDARuntime", () => {
             makeEdaTestLayer({
               sessionId: SessionId.make(SESSION_ID),
               ids: undefined,
-              parts: [firstRejectedStream, secondRejectedStream],
+              parts: [firstRejectedStream, secondRejectedStream, thirdRejectedStream],
               toolSchemas: new Map([["noop", NoopParams]]),
             }),
           ),
@@ -459,7 +486,7 @@ describe("EDARuntime", () => {
         : [],
     );
 
-    expect(rejected).toHaveLength(2);
+    expect(rejected).toHaveLength(3);
     expect(terminal.event.type).toBe("CommandFailed");
     expect(eventTypes).toContain("RunFailed");
     expect(exhaustingTurnTerminals).toEqual(["TurnFailed"]);
@@ -716,5 +743,498 @@ describe("EDARuntime", () => {
         payload: { command: { commandId: CommandId.make(SECOND_COMMAND_ID) } },
       },
     });
+  });
+
+  it("self-corrects unknown tool names with sorted available tools feedback", async () => {
+    const RunBashTool = Tool.make("runBash", {
+      parameters: Schema.Struct({ command: Schema.NonEmptyString }),
+      success: Schema.String,
+    });
+    const GlobTool = Tool.make("glob", {
+      parameters: Schema.Struct({ pattern: Schema.NonEmptyString }),
+      success: Schema.String,
+    });
+    const toolkit = await Effect.runPromise(
+      makeEDAToolkit([RunBashTool, GlobTool], {
+        runBash: ({ command: cmd }) => Effect.succeed(`ran:${cmd}`),
+        glob: ({ pattern }) => Effect.succeed(`glob:${pattern}`),
+      }),
+    );
+
+    const turn1 = Stream.make(
+      Response.makePart("tool-call", {
+        id: "call-1",
+        name: "bash",
+        params: { command: "pwd" },
+        providerExecuted: false,
+      }),
+      Response.makePart("finish", { reason: "tool-calls", usage: usage(), response: undefined }),
+    );
+    const turn2 = Stream.make(
+      Response.makePart("tool-call", {
+        id: "call-2",
+        name: "runBash",
+        params: { command: "pwd" },
+        providerExecuted: false,
+      }),
+      Response.makePart("finish", { reason: "tool-calls", usage: usage(), response: undefined }),
+    );
+    const turn3 = Stream.make(
+      Response.makePart("text-delta", { id: "t-3", delta: "done" }),
+      Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+    );
+
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.submitAndBlock(command);
+        const snapshot = yield* runtime.snapshot();
+        const replay = yield* runtime.eventsAfter(SequenceNumber.make(0));
+        const events = Array.from(
+          yield* replay.pipe(Stream.take(snapshot.state.lastSeq), Stream.runCollect),
+        );
+        return { events, terminal, state: snapshot.state };
+      }),
+    ).pipe(
+      Effect.provide(
+        EDARuntime.Live({
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }).pipe(
+          Layer.provideMerge(
+            makeEdaTestLayer({
+              sessionId: SessionId.make(SESSION_ID),
+              parts: [turn1, turn2, turn3],
+              toolkit,
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const { events, terminal, state } = await Effect.runPromise(program);
+    expect(terminal.event.type).toBe("CommandCompleted");
+    const rejected = events.find((e) => e.event.type === "ToolCallRejected");
+    expect(
+      rejected?.event.type === "ToolCallRejected" && rejected.event.payload.promptPart.result,
+    ).toMatchObject({
+      reason: "unknown-tool",
+      message: "Unknown tool: bash. Available tools: glob, runBash",
+    });
+    expect(() => contextProjectionPrompt(state, undefined)).not.toThrow();
+  });
+
+  it("self-corrects invalid schema params and normalizes non-object params to {} for replay", async () => {
+    const RunBashTool = Tool.make("runBash", {
+      parameters: Schema.Struct({ command: Schema.NonEmptyString }),
+      success: Schema.String,
+    });
+    const toolkit = await Effect.runPromise(
+      makeEDAToolkit([RunBashTool], {
+        runBash: ({ command: cmd }) => Effect.succeed(`ran:${cmd}`),
+      }),
+    );
+
+    const turn1 = Stream.make(
+      Response.makePart("tool-call", {
+        id: "call-empty",
+        name: "runBash",
+        params: { command: "" },
+        providerExecuted: false,
+      }),
+      Response.makePart("tool-call", {
+        id: "call-primitive",
+        name: "runBash",
+        params: "not-an-object",
+        providerExecuted: false,
+      }),
+      Response.makePart("finish", { reason: "tool-calls", usage: usage(), response: undefined }),
+    );
+    const turn2 = Stream.make(
+      Response.makePart("tool-call", {
+        id: "call-ok",
+        name: "runBash",
+        params: { command: "ls" },
+        providerExecuted: false,
+      }),
+      Response.makePart("finish", { reason: "tool-calls", usage: usage(), response: undefined }),
+    );
+    const turn3 = Stream.make(
+      Response.makePart("text-delta", { id: "t-3", delta: "fixed" }),
+      Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+    );
+
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.submitAndBlock(command);
+        const snapshot = yield* runtime.snapshot();
+        const replay = yield* runtime.eventsAfter(SequenceNumber.make(0));
+        const events = Array.from(
+          yield* replay.pipe(Stream.take(snapshot.state.lastSeq), Stream.runCollect),
+        );
+        return { events, terminal, state: snapshot.state };
+      }),
+    ).pipe(
+      Effect.provide(
+        EDARuntime.Live({
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }).pipe(
+          Layer.provideMerge(
+            makeEdaTestLayer({
+              sessionId: SessionId.make(SESSION_ID),
+              parts: [turn1, turn2, turn3],
+              toolkit,
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const { events, terminal, state } = await Effect.runPromise(program);
+    expect(terminal.event.type).toBe("CommandCompleted");
+    const firstAssistant = events.find((e) => e.event.type === "AssistantMessageCommitted");
+    expect(firstAssistant?.event.type).toBe("AssistantMessageCommitted");
+    if (firstAssistant?.event.type === "AssistantMessageCommitted") {
+      const primitivePart = firstAssistant.event.payload.promptParts.find(
+        (part) => part.type === "tool-call" && part.id === "call-primitive",
+      );
+      expect(primitivePart).toMatchObject({ type: "tool-call", id: "call-primitive", params: {} });
+    }
+    expect(() => contextProjectionPrompt(state, undefined)).not.toThrow();
+  });
+
+  it("recovers mid-stream ToolParameterValidationError on malformed JSON drafts (including mixed valid + invalid calls)", async () => {
+    const executed: Array<string> = [];
+    const RunBashTool = Tool.make("runBash", {
+      parameters: Schema.Struct({ command: Schema.NonEmptyString }),
+      success: Schema.String,
+    });
+    const toolkit = await Effect.runPromise(
+      makeEDAToolkit([RunBashTool], {
+        runBash: ({ command: cmd }) =>
+          Effect.sync(() => {
+            executed.push(cmd);
+            return `ran:${cmd}`;
+          }),
+      }),
+    );
+
+    const jsonErr = AiError.make({
+      module: "OpenAiLanguageModel",
+      method: "makeStreamResponse",
+      reason: new AiError.ToolParameterValidationError({
+        toolName: "runBash",
+        toolParams: {},
+        description: "SyntaxError: Unterminated string in JSON",
+      }),
+    });
+
+    // Turn 1: valid call #1 + invalid-JSON call #2 (throws ToolParameterValidationError after tool-params-delta)
+    const turn1 = Stream.concat(
+      Stream.make(
+        Response.makePart("tool-params-start", {
+          id: "call-valid",
+          name: "runBash",
+          providerExecuted: false,
+        }),
+        Response.makePart("tool-params-delta", { id: "call-valid", delta: '{"command":"pwd"}' }),
+        Response.makePart("tool-params-end", { id: "call-valid" }),
+        Response.makePart("tool-call", {
+          id: "call-valid",
+          name: "runBash",
+          params: { command: "pwd" },
+          providerExecuted: false,
+        }),
+        Response.makePart("tool-params-start", {
+          id: "call-malformed",
+          name: "runBash",
+          providerExecuted: false,
+        }),
+        Response.makePart("tool-params-delta", {
+          id: "call-malformed",
+          delta: '{"command":"unterminated',
+        }),
+      ),
+      Stream.fail(jsonErr),
+    );
+    // Turn 2: single invalid-JSON call only
+    const turn2 = Stream.concat(
+      Stream.make(
+        Response.makePart("tool-params-start", {
+          id: "call-malformed-2",
+          name: "runBash",
+          providerExecuted: false,
+        }),
+        Response.makePart("tool-params-delta", { id: "call-malformed-2", delta: "{bad" }),
+      ),
+      Stream.fail(jsonErr),
+    );
+    // Turn 3: model self-corrects
+    const turn3 = Stream.make(
+      Response.makePart("tool-call", {
+        id: "call-fixed",
+        name: "runBash",
+        params: { command: "echo ok" },
+        providerExecuted: false,
+      }),
+      Response.makePart("finish", { reason: "tool-calls", usage: usage(), response: undefined }),
+    );
+    const turn4 = Stream.make(
+      Response.makePart("text-delta", { id: "t-4", delta: "all good" }),
+      Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+    );
+
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.submitAndBlock(command);
+        const snapshot = yield* runtime.snapshot();
+        const replay = yield* runtime.eventsAfter(SequenceNumber.make(0));
+        const events = Array.from(
+          yield* replay.pipe(Stream.take(snapshot.state.lastSeq), Stream.runCollect),
+        );
+        return { events, terminal, state: snapshot.state };
+      }),
+    ).pipe(
+      Effect.provide(
+        EDARuntime.Live({
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }).pipe(
+          Layer.provideMerge(
+            makeEdaTestLayer({
+              sessionId: SessionId.make(SESSION_ID),
+              parts: [turn1, turn2, turn3, turn4],
+              toolkit,
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const { events, terminal, state } = await Effect.runPromise(program);
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(executed).toEqual(["pwd", "echo ok"]);
+    const rejected = events.filter((e) => e.event.type === "ToolCallRejected");
+    expect(rejected).toHaveLength(2);
+    expect(() => contextProjectionPrompt(state, undefined)).not.toThrow();
+  });
+
+  it("still fails as InferenceFailed when ToolParameterValidationError occurs with no open tool drafts", async () => {
+    const jsonErr = AiError.make({
+      module: "GoogleLanguageModel",
+      method: "makeStreamResponse",
+      reason: new AiError.ToolParameterValidationError({
+        toolName: "runBash",
+        toolParams: {},
+        description: "MALFORMED_FUNCTION_CALL",
+      }),
+    });
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.submitAndBlock(command);
+        const snapshot = yield* runtime.snapshot();
+        const replay = yield* runtime.eventsAfter(SequenceNumber.make(0));
+        const events = Array.from(
+          yield* replay.pipe(Stream.take(snapshot.state.lastSeq), Stream.runCollect),
+        );
+        return { events, terminal };
+      }),
+    ).pipe(
+      Effect.provide(
+        EDARuntime.Live({
+          modelSelection: { provider: "test", modelId: "test-model" },
+        }).pipe(
+          Layer.provideMerge(
+            makeEdaTestLayer({
+              sessionId: SessionId.make(SESSION_ID),
+              parts: [Stream.fail(jsonErr)],
+            }),
+          ),
+        ),
+      ),
+    );
+    const { events, terminal } = await Effect.runPromise(program);
+    expect(terminal.event.type).toBe("CommandFailed");
+    expect(events.some((e) => e.event.type === "InferenceFailed")).toBe(true);
+    expect(events.some((e) => e.event.type === "ToolCallRejected")).toBe(false);
+  });
+
+  it("normalizes retired model selections via ModelResolver.normalizeSelection across SessionState and Compaction", async () => {
+    const legacySelection: ModelSelectionPayload = {
+      provider: "legacy-gia-agent",
+      modelId: "legacy-transcript",
+    };
+    const modernSelection: ModelSelectionPayload = {
+      provider: "openai",
+      modelId: "gpt-6.1-sol",
+      settings: { effort: "medium" },
+    };
+    const resolvedSelections: Array<ModelSelectionPayload | undefined> = [];
+    const preparedSelections: Array<ModelSelectionPayload | undefined> = [];
+    const compactedSelections: Array<ModelSelectionPayload | undefined> = [];
+
+    const legacyRunId = RunId.make("018f6bd5-2f2a-7b1e-9f1a-000000000001");
+    const legacyCommandId = CommandId.make("018f6bd5-2f2a-7b1e-8f1b-000000000001");
+    const seedEvents = [
+      RunStartedEvent.make({
+        namespace: effectDurableAgentNamespace,
+        type: "RunStarted",
+        schemaVersion: schemaV1,
+        durability: "durable",
+        sessionId: SessionId.make(SESSION_ID),
+        eventId: EventId.make("018f6bd5-2f2a-7b1e-8f2a-000000000001"),
+        createdAtMs: UnixEpochMillis.make(1),
+        trace: makeRootEDAEventTrace(),
+        payload: {
+          commandIds: [legacyCommandId],
+          runId: legacyRunId,
+          modelSelection: legacySelection,
+        },
+      }),
+      UserMessageCommittedEvent.make({
+        namespace: effectDurableAgentNamespace,
+        type: "UserMessageCommitted",
+        schemaVersion: schemaV1,
+        durability: "durable",
+        sessionId: SessionId.make(SESSION_ID),
+        eventId: EventId.make("018f6bd5-2f2a-7b1e-8f2a-000000000002"),
+        createdAtMs: UnixEpochMillis.make(2),
+        trace: makeRootEDAEventTrace(),
+        payload: {
+          messageId: MessageId.make("018f6bd5-2f2a-7b1e-8f3b-000000000001"),
+          commandId: legacyCommandId,
+          content: [Prompt.textPart({ text: "legacy question" })],
+        },
+      }),
+      AssistantMessageCommittedEvent.make({
+        namespace: effectDurableAgentNamespace,
+        type: "AssistantMessageCommitted",
+        schemaVersion: schemaV1,
+        durability: "durable",
+        sessionId: SessionId.make(SESSION_ID),
+        eventId: EventId.make("018f6bd5-2f2a-7b1e-8f2a-000000000003"),
+        createdAtMs: UnixEpochMillis.make(3),
+        trace: makeRootEDAEventTrace(),
+        payload: {
+          messageId: MessageId.make("018f6bd5-2f2a-7b1e-8f3b-000000000002"),
+          runId: legacyRunId,
+          turnId: TurnId.make("018f6bd5-2f2a-7b1e-af1a-000000000001"),
+          inferenceId: InferenceId.make("018f6bd5-2f2a-7b1e-bf1a-000000000001"),
+          promptParts: [Prompt.textPart({ text: "legacy answer" })],
+        },
+      }),
+      {
+        namespace: effectDurableAgentNamespace,
+        type: "RunCompleted" as const,
+        schemaVersion: schemaV1,
+        durability: "durable" as const,
+        sessionId: SessionId.make(SESSION_ID),
+        eventId: EventId.make("018f6bd5-2f2a-7b1e-8f2a-000000000004"),
+        createdAtMs: UnixEpochMillis.make(4),
+        trace: makeRootEDAEventTrace(),
+        payload: { runId: legacyRunId },
+      },
+    ];
+
+    const fakeModelLayer = makeLanguageModelLayer([
+      Stream.make(
+        Response.makePart("text-delta", { id: "t-1", delta: "migrated answer" }),
+        Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+      ),
+    ]);
+
+    const modelResolverLayer = Layer.effect(
+      ModelResolver,
+      Effect.gen(function* () {
+        const model = yield* LanguageModel.LanguageModel;
+        return {
+          normalizeSelection: (selection: ModelSelectionPayload) =>
+            selection.provider === "legacy-gia-agent" ? modernSelection : selection,
+          resolve: (selection: ModelSelectionPayload | undefined) => {
+            resolvedSelections.push(selection);
+            if (selection?.provider === "legacy-gia-agent") {
+              return Effect.die(new Error("Gia does not serve legacy-gia-agent models."));
+            }
+            return Effect.succeed(model);
+          },
+          preparePrompt: (selection: ModelSelectionPayload | undefined, prompt: Prompt.Prompt) => {
+            preparedSelections.push(selection);
+            return prompt;
+          },
+        };
+      }),
+    ).pipe(Layer.provide(fakeModelLayer));
+
+    let compactedOnce = false;
+    const compactionPolicyLayer = Layer.succeed(CompactionPolicy, {
+      plan: ({ state }) =>
+        Effect.sync(() => {
+          if (compactedOnce || state.lastSeq < 5) return undefined;
+          compactedOnce = true;
+          return CompactionPlan.make({
+            policyId: CompactionPolicyId.make("test-policy"),
+            sourceFromSeq: SequenceNumber.make(1),
+            sourceToSeq: SequenceNumber.make(3),
+            retainedFromContextSeq: SequenceNumber.make(4),
+          });
+        }),
+    });
+    const compactionExecutorLayer = Layer.succeed(CompactionExecutor, {
+      id: CompactionExecutorId.make("test-exec"),
+      execute: (input) => {
+        compactedSelections.push(input.state.modelSelection);
+        return Effect.succeed(
+          CompactionOutput.make({
+            text: "summary",
+            promptMessage: Prompt.makeMessage("user", {
+              content: [Prompt.textPart({ text: "summary" })],
+            }),
+          }),
+        );
+      },
+    });
+
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.submitAndBlock(command);
+        const snapshot = yield* runtime.snapshot();
+        const replay = yield* runtime.eventsAfter(SequenceNumber.make(0));
+        const events = Array.from(
+          yield* replay.pipe(Stream.take(snapshot.state.lastSeq), Stream.runCollect),
+        );
+        return { events, terminal };
+      }),
+    ).pipe(
+      Effect.provide(
+        EDARuntime.Live({ modelSelection: modernSelection }).pipe(
+          Layer.provideMerge(
+            makeEdaTestLayer({
+              sessionId: SessionId.make(SESSION_ID),
+              seedEvents,
+              modelResolverLayer,
+              compactionPolicyLayer,
+              compactionExecutorLayer,
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const { events, terminal } = await Effect.runPromise(program);
+    expect(terminal.event.type).toBe("CommandCompleted");
+    const newRunStarted = events.filter((e) => e.event.type === "RunStarted").at(-1);
+    expect(
+      newRunStarted?.event.type === "RunStarted" && newRunStarted.event.payload.modelSelection,
+    ).toEqual(modernSelection);
+    const compactionCompleted = events.find((e) => e.event.type === "CompactionCompleted");
+    expect(
+      compactionCompleted?.event.type === "CompactionCompleted" &&
+        compactionCompleted.event.payload.modelSelection,
+    ).toEqual(modernSelection);
+    expect(resolvedSelections).toEqual([modernSelection, modernSelection]);
+    expect(preparedSelections).toEqual([modernSelection, modernSelection]);
+    expect(compactedSelections).toEqual([modernSelection]);
   });
 });

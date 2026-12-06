@@ -24,6 +24,12 @@ export type RunContinuationDecision =
       readonly _tag: "CompleteRun";
     };
 
+/** Default maximum consecutive rejection-only turns allowed before failing a run. */
+export const defaultMaxConsecutiveToolRejectionCorrections = 2;
+
+/** Default run-wide cap on rejection-only turns before failing a run. */
+export const defaultMaxTotalToolRejectionCorrections = 5;
+
 /**
  * Decide whether a completed turn should continue its run before run terminalization.
  *
@@ -33,8 +39,14 @@ export const decideRunContinuation = (input: {
   readonly runId: RunId;
   readonly turnId: TurnId;
   readonly state: ReducedState;
+  /** Maximum consecutive rejection-only turns allowed per run. Defaults to `2`. */
   readonly maxToolRejectionCorrections?: number;
+  /** Maximum total rejection-only turns allowed across the run. Defaults to `5`. */
+  readonly maxTotalToolRejectionCorrections?: number;
+  /** Total rejection-only turns recorded across the run (survives compaction). */
   readonly rejectedTurnCount?: number;
+  /** Consecutive rejection-only turns ending at `turnId` (survives compaction). */
+  readonly consecutiveRejectedTurnCount?: number;
 }): RunContinuationDecision => {
   const currentTurnTools = toolCallsForTurn(input.state, input.runId, input.turnId);
   const created = currentTurnTools.filter((tool) => tool.decision?._tag === "Created");
@@ -53,18 +65,33 @@ export const decideRunContinuation = (input: {
     };
   }
 
-  if (rejected.length > 0) {
-    const correctionLimit = input.maxToolRejectionCorrections ?? 1;
-    const rejectedTurnCount =
-      input.rejectedTurnCount ?? countRejectedTurns(input.state, input.runId);
-    if (rejectedTurnCount > correctionLimit) {
+  if (rejected.length > 0 && created.length === 0) {
+    const consecutiveLimit =
+      input.maxToolRejectionCorrections ?? defaultMaxConsecutiveToolRejectionCorrections;
+    const totalLimit =
+      input.maxTotalToolRejectionCorrections ?? defaultMaxTotalToolRejectionCorrections;
+    const counts =
+      input.rejectedTurnCount === undefined || input.consecutiveRejectedTurnCount === undefined
+        ? countRejectionOnlyTurns(input.state, input.runId)
+        : undefined;
+    const totalRejectedTurns = input.rejectedTurnCount ?? counts?.total ?? 0;
+    const consecutiveRejectedTurns =
+      input.consecutiveRejectedTurnCount ??
+      (input.rejectedTurnCount !== undefined
+        ? input.rejectedTurnCount
+        : (counts?.consecutive ?? 0));
+    if (consecutiveRejectedTurns > consecutiveLimit || totalRejectedTurns > totalLimit) {
       return {
         _tag: "FailRun",
         error: FailurePayload.make({
           message: "tool rejection correction exhausted",
           code: "tool.rejection_correction_exhausted",
           details: {
-            limit: correctionLimit,
+            limit: consecutiveRejectedTurns > consecutiveLimit ? consecutiveLimit : totalLimit,
+            consecutiveLimit,
+            totalLimit,
+            consecutiveRejectedTurns,
+            totalRejectedTurns,
             rejectedToolCallIds: rejected.map((tool) => tool.toolCallId),
           },
         }),
@@ -116,12 +143,47 @@ const toolCallsForTurn = (
     (tool) => tool.decision?.runId === runId && tool.decision.turnId === turnId,
   );
 
-const countRejectedTurns = (state: ReducedState, runId: RunId): number => {
-  const turnIds = new Set<TurnId>();
+const countRejectionOnlyTurns = (
+  state: ReducedState,
+  runId: RunId,
+): { readonly total: number; readonly consecutive: number } => {
+  const turnStats = new Map<
+    TurnId,
+    { orderSeq: number; hasCreated: boolean; hasRejected: boolean }
+  >();
+  for (const turn of state.turns.values()) {
+    if (turn.runId !== runId) continue;
+    turnStats.set(turn.turnId, {
+      orderSeq: turn.startedSeq,
+      hasCreated: false,
+      hasRejected: false,
+    });
+  }
   for (const tool of state.toolCalls.values()) {
-    if (tool.decision?._tag === "Rejected" && tool.decision.runId === runId) {
-      turnIds.add(tool.decision.turnId);
+    const decision = tool.decision;
+    if (decision === undefined || decision.runId !== runId) continue;
+    const current = turnStats.get(decision.turnId) ?? {
+      orderSeq: decision.seq,
+      hasCreated: false,
+      hasRejected: false,
+    };
+    if (decision._tag === "Created" && !decision.providerExecuted) {
+      current.hasCreated = true;
+    } else if (decision._tag === "Rejected") {
+      current.hasRejected = true;
+    }
+    turnStats.set(decision.turnId, current);
+  }
+  const ordered = Array.from(turnStats.values()).sort((a, b) => a.orderSeq - b.orderSeq);
+  let total = 0;
+  let consecutive = 0;
+  for (const stat of ordered) {
+    if (stat.hasRejected && !stat.hasCreated) {
+      total += 1;
+      consecutive += 1;
+    } else {
+      consecutive = 0;
     }
   }
-  return turnIds.size;
+  return { total, consecutive };
 };

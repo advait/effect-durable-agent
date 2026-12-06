@@ -13,6 +13,12 @@ export class ModelResolver extends Context.Service<
       selection: ModelSelectionPayload | undefined,
     ) => Effect.Effect<LanguageModel.LanguageModel>;
     /**
+     * Optional migration hook that maps a retired or legacy model selection to a currently served
+     * selection before `RunStarted`, `InferenceRunner`, `CompactionRunner`, and `resolve`.
+     * Defaults to identity.
+     */
+    readonly normalizeSelection?: (selection: ModelSelectionPayload) => ModelSelectionPayload;
+    /**
      * Rewrites an EDA prompt into the selected provider's request shape just before a model call,
      * for example turning EDA cache hints into provider cache breakpoints. Defaults to identity.
      */

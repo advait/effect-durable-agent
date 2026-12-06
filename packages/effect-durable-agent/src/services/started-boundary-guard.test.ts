@@ -19,7 +19,11 @@ import {
 import { EDADurableEvent, FailurePayload } from "../types/events";
 import { CommittedDurableEvent, EDASessionStoreError } from "./session-store";
 import { EventFactory } from "./event-factory";
-import { makeStartedBoundaryGuard, type DurableBoundaryAppender } from "./started-boundary-guard";
+import {
+  failurePayloadFromUnknown,
+  makeStartedBoundaryGuard,
+  type DurableBoundaryAppender,
+} from "./started-boundary-guard";
 import { makeEdaTestLayer } from "../testkit/layers";
 
 const SESSION_ID = "018f6bd5-2f2a-7b1e-8f1a-1f2e3d4c5b6a";
@@ -262,5 +266,77 @@ describe("makeStartedBoundaryGuard", () => {
       "terminal commit refused",
     );
     expect(recorded).toEqual([started]);
+  });
+});
+
+describe("failurePayloadFromUnknown", () => {
+  it("extracts message and code from plain and nested structured error objects", () => {
+    expect(
+      failurePayloadFromUnknown({
+        type: "error",
+        code: "server_is_overloaded",
+        message: "Our servers are currently overloaded. Please try again later.",
+        param: null,
+        sequence_number: 2,
+      }),
+    ).toEqual({
+      message: "Our servers are currently overloaded. Please try again later.",
+      code: "server_is_overloaded",
+      details: {
+        type: "error",
+        code: "server_is_overloaded",
+        message: "Our servers are currently overloaded. Please try again later.",
+        param: null,
+        sequence_number: 2,
+      },
+    });
+
+    expect(
+      failurePayloadFromUnknown({
+        type: "error",
+        error: { type: "api_error", code: "internal_error", message: "Anthropic upstream error" },
+      }),
+    ).toEqual({
+      message: "Anthropic upstream error",
+      code: "internal_error",
+      details: {
+        type: "error",
+        error: { type: "api_error", code: "internal_error", message: "Anthropic upstream error" },
+      },
+    });
+  });
+
+  it("extracts fallback keys (reason, error, description, _tag, code, type) and non-empty primitives", () => {
+    expect(failurePayloadFromUnknown({ reason: "boom: recovered" })).toMatchObject({
+      message: "boom: recovered",
+    });
+    expect(failurePayloadFromUnknown({ error: "plain string error" })).toMatchObject({
+      message: "plain string error",
+    });
+    expect(failurePayloadFromUnknown({ description: "rate limit reached" })).toMatchObject({
+      message: "rate limit reached",
+    });
+    expect(failurePayloadFromUnknown({ _tag: "CustomRpcFailure" })).toMatchObject({
+      message: "CustomRpcFailure",
+    });
+    expect(failurePayloadFromUnknown({ code: "E_TIMEOUT" })).toMatchObject({
+      message: "E_TIMEOUT",
+      code: "E_TIMEOUT",
+    });
+    expect(failurePayloadFromUnknown({ type: "overloaded_error" })).toMatchObject({
+      message: "overloaded_error",
+    });
+    expect(failurePayloadFromUnknown(503)).toEqual({ message: "503", details: 503 });
+    expect(failurePayloadFromUnknown(false)).toEqual({ message: "false", details: false });
+    expect(failurePayloadFromUnknown(42n)).toEqual({ message: "42" });
+  });
+
+  it("preserves Unknown error fallback for empty or opaque values", () => {
+    expect(failurePayloadFromUnknown({})).toEqual({ message: "Unknown error", details: {} });
+    expect(failurePayloadFromUnknown(null)).toEqual({ message: "Unknown error", details: null });
+    expect(failurePayloadFromUnknown(undefined)).toEqual({
+      message: "Unknown error",
+      details: undefined,
+    });
   });
 });

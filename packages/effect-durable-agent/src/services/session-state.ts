@@ -48,7 +48,12 @@ import {
   type ToolCallRecord,
 } from "../domain/reduced-state";
 import { ContextProjection, emptyContextProjection } from "../domain/context-projection";
-import { decideRunContinuation } from "../domain/run-continuation-policy";
+import {
+  decideRunContinuation,
+  defaultMaxConsecutiveToolRejectionCorrections,
+  defaultMaxTotalToolRejectionCorrections,
+} from "../domain/run-continuation-policy";
+import { ModelResolver } from "./model-resolver";
 import {
   isSessionRecoveryPlanEmpty,
   normalizeMaxConsecutiveRecoveries,
@@ -375,6 +380,10 @@ export interface SessionStateShape extends SessionEventSink {
 export interface SessionStateOptions {
   /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
   readonly maxConsecutiveRecoveries?: number;
+  /** Maximum consecutive rejection-only turns allowed per run. Defaults to `2`. */
+  readonly maxToolRejectionCorrections?: number;
+  /** Maximum run-wide rejection-only turns allowed per run. Defaults to `5`. */
+  readonly maxTotalToolRejectionCorrections?: number;
 }
 
 /** Internal authoritative live state and root control loop for one session. */
@@ -399,7 +408,6 @@ export class SessionState extends Context.Service<SessionState, SessionStateShap
 }
 
 const defaultMaxToolCallsPerRun = NonNegativeInt.make(20);
-const maxToolRejectionCorrections = 1;
 
 const toolCancelledPromptPartFromRecord = (
   tool: ToolCallRecord,
@@ -457,11 +465,18 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
             options.maxConsecutiveRecoveries,
           ),
         };
+  const maxToolRejectionCorrections =
+    options?.maxToolRejectionCorrections ?? defaultMaxConsecutiveToolRejectionCorrections;
+  const maxTotalToolRejectionCorrections =
+    options?.maxTotalToolRejectionCorrections ?? defaultMaxTotalToolRejectionCorrections;
   const store = yield* EDASessionStore;
   const liveBus = yield* LiveEventBus;
   const keepAlive = yield* EDAKeepAlive;
   const ids = yield* IdGenerator;
   const events = yield* EventFactory;
+  const models = yield* ModelResolver;
+  const normalizeModelSelection = (selection: ModelSelectionPayload): ModelSelectionPayload =>
+    models.normalizeSelection?.(selection) ?? selection;
   const turnRunner = yield* TurnRunner;
   const compactionRunner = yield* CompactionRunner;
   const promptProjector = yield* EDAPromptProjector;
@@ -1449,8 +1464,13 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
         (input.maxToolCallsPerRun ?? defaultMaxToolCallsPerRun) - (budget?.toolCalls ?? 0),
       ),
     );
+    const priorConsecutiveRejections = budget?.consecutiveRejectionOnlyTurns ?? 0;
+    const priorTotalRejections = budget?.rejectionOnlyTurnIds.size ?? 0;
     const remainingToolRejectionCorrections = NonNegativeInt.make(
-      Math.max(0, maxToolRejectionCorrections - (budget?.rejectedTurnIds.size ?? 0)),
+      Math.min(
+        Math.max(0, maxToolRejectionCorrections - priorConsecutiveRejections),
+        Math.max(0, maxTotalToolRejectionCorrections - priorTotalRejections),
+      ),
     );
     yield* annotateEdaSpan({
       "eda.command.id": input.commandId,
@@ -1913,8 +1933,9 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
               request.work._tag === "Recovery"
                 ? initial.runs.get(request.work.interruptedRunId)
                 : undefined;
-            const modelSelection =
-              predecessor?.modelSelection ?? initial.modelSelection ?? input.modelSelection;
+            const modelSelection = normalizeModelSelection(
+              predecessor?.modelSelection ?? initial.modelSelection ?? input.modelSelection,
+            );
             const runId = yield* ids.makeRunId();
             const trace = yield* startRunTrace({
               commandId: command.commandId,
@@ -2248,7 +2269,9 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
           );
     input = {
       ...input,
-      modelSelection: plan.continuation?.run.modelSelection ?? input.modelSelection,
+      modelSelection: normalizeModelSelection(
+        plan.continuation?.run.modelSelection ?? input.modelSelection,
+      ),
     };
     yield* annotateEdaSpan({
       "eda.recovery.reason": reason,
@@ -2993,15 +3016,18 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
         const continuation: EDATurnContinuation = decorate(
           continuationHooks,
           ctx,
-          (): EDATurnContinuation =>
-            decideRunContinuation({
+          (): EDATurnContinuation => {
+            const budget = registry.get(sessionAtoms.runBudgets).get(active.runId);
+            return decideRunContinuation({
               runId: active.runId,
               turnId: active.turnId,
               state: current,
               maxToolRejectionCorrections,
-              rejectedTurnCount:
-                registry.get(sessionAtoms.runBudgets).get(active.runId)?.rejectedTurnIds.size ?? 0,
-            }),
+              maxTotalToolRejectionCorrections,
+              rejectedTurnCount: budget?.rejectionOnlyTurnIds.size ?? 0,
+              consecutiveRejectedTurnCount: budget?.consecutiveRejectionOnlyTurns ?? 0,
+            });
+          },
         );
         const admitted = yield* admitPolicyEvents("wrapTurnContinuation", continuation.events);
         if (Result.isFailure(admitted)) {
@@ -3146,7 +3172,10 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     // A reservation no grant can satisfy would hold the next-run slot from every later message.
     yield* retireIneligibleRequest();
     const current = yield* currentReduced();
-    input = { ...input, modelSelection: current.modelSelection ?? input.modelSelection };
+    input = {
+      ...input,
+      modelSelection: normalizeModelSelection(current.modelSelection ?? input.modelSelection),
+    };
 
     if (execution?._tag === "FailedTurn") {
       return execution.result;
@@ -3344,13 +3373,16 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
         const recovery = yield* withFatalRecording(
           recoverSession(initial, startupRecoveryReason, {
             ...input,
-            modelSelection: initial.modelSelection ?? input.modelSelection,
+            modelSelection: normalizeModelSelection(initial.modelSelection ?? input.modelSelection),
           }),
         );
         return { initial, recovery };
       }),
     );
-    input = { ...input, modelSelection: initial.modelSelection ?? input.modelSelection };
+    input = {
+      ...input,
+      modelSelection: normalizeModelSelection(initial.modelSelection ?? input.modelSelection),
+    };
     yield* requestStartupRecoveryCheckpointIfNeeded();
     if (recovery.continuation !== undefined) {
       yield* closeRunTraceOnFailure(

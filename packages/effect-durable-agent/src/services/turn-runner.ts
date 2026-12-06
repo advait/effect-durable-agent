@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as Prompt from "effect/ai/Prompt";
 
 import { assertNeverError } from "../domain/assert-never";
+import { defaultMaxConsecutiveToolRejectionCorrections } from "../domain/run-continuation-policy";
 import { RunId, TurnId } from "../types/core";
 import {
   FailurePayload,
@@ -88,7 +89,9 @@ export type TurnRunResult = typeof TurnRunResult.Type;
 /** Error surface for the turn runner's inference and tool orchestration. */
 export type TurnRunnerError = EDASessionStoreError | InferenceRunnerError | ToolExecutorError;
 
-const defaultMaxToolRejectionCorrections = NonNegativeInt.make(1);
+const defaultMaxToolRejectionCorrections = NonNegativeInt.make(
+  defaultMaxConsecutiveToolRejectionCorrections,
+);
 const defaultMaxToolCallsPerRun = NonNegativeInt.make(20);
 const maxToolExecutionConcurrency = 10;
 
@@ -177,7 +180,11 @@ const makeLiveTurnRunner = Effect.gen(function* () {
             yield* executeFrameworkToolCalls(input.eventSink, events, frameworkCreated);
           }
           const completed = yield* requireInferenceCompleted(inference.terminal.committed);
-          if (rejected.length > 0 && rejectedToolCorrectionExhausted(input)) {
+          if (
+            rejected.length > 0 &&
+            created.length === 0 &&
+            rejectedToolCorrectionExhausted(input)
+          ) {
             const committed = yield* failTurnForRejectedToolCorrectionExhaustion({
               eventSink: input.eventSink,
               events,

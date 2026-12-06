@@ -15,7 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import type * as AiError from "effect/ai/AiError";
+import * as AiError from "effect/ai/AiError";
 import { ModelResolver } from "./model-resolver";
 import { makeUsagePayload } from "./provider-usage";
 import * as Prompt from "effect/ai/Prompt";
@@ -189,6 +189,7 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
     eventSink: SessionEventSink,
     state: RunInferenceState,
     part: InferenceRunnerStreamPart,
+    activeToolkit: EDAModelToolkit | undefined,
     setLatestState: (state: RunInferenceState) => Effect.Effect<void>,
   ) =>
     Effect.gen(function* () {
@@ -208,9 +209,9 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
         return { ...state, partsRecorded: state.partsRecorded + 1 };
       }
 
-      const input = yield* makeStepInput(state.inference, part);
+      const input = yield* makeStepInput(state.inference, part, activeToolkit);
       const stepped = step(state.inference, input);
-      const responseContext = recordResponseContext(state.responseContext, part);
+      const responseContext = recordResponseContext(state.responseContext, part, input);
       const nextBeforeEmissions = {
         inference: stepped.next,
         partsRecorded: state.partsRecorded + 1,
@@ -230,7 +231,11 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
       };
     });
 
-  const makeStepInput = (state: InferenceState, part: InferenceRunnerStreamPart) =>
+  const makeStepInput = (
+    state: InferenceState,
+    part: InferenceRunnerStreamPart,
+    activeToolkit: EDAModelToolkit | undefined,
+  ) =>
     Effect.gen(function* () {
       switch (part.type) {
         case "text-start":
@@ -290,7 +295,7 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
             toolName: ToolName.make(part.name),
             params: part.params,
             providerExecuted: part.providerExecuted,
-            validation: yield* validateToolCall(part.name, part.params),
+            validation: yield* validateToolCall(part.name, part.params, activeToolkit),
           } satisfies InferenceStepInput;
         }
         case "tool-result":
@@ -323,11 +328,26 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
       }
     });
 
-  const validateToolCall = (toolName: string, params: unknown) =>
+  const validateToolCall = (
+    toolName: string,
+    params: unknown,
+    activeToolkit: EDAModelToolkit | undefined,
+  ) =>
     Effect.gen(function* () {
-      const schema = yield* toolRegistry.getParamsSchema(ToolName.make(toolName));
+      const availableTools =
+        activeToolkit === undefined ? undefined : Object.keys(activeToolkit.tools);
+      const schema =
+        activeToolkit === undefined
+          ? yield* toolRegistry.getParamsSchema(ToolName.make(toolName))
+          : activeToolkit.tools[toolName] === undefined
+            ? undefined
+            : ((yield* toolRegistry.getParamsSchema(ToolName.make(toolName))) ??
+              activeToolkit.tools[toolName]?.parametersSchema);
       if (schema === undefined) {
-        return { _tag: "UnknownTool" } satisfies ToolValidation;
+        return {
+          _tag: "UnknownTool",
+          ...(availableTools === undefined ? {} : { availableTools }),
+        } satisfies ToolValidation;
       }
       return validateParams(schema, params);
     });
@@ -526,9 +546,92 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
       } satisfies RunInferenceState;
     });
 
+  const recoverMalformedToolCallDrafts = (
+    eventSink: SessionEventSink,
+    state: RunInferenceState,
+    error: AiError.AiError,
+  ) =>
+    Effect.gen(function* () {
+      if (state.inference.phase === "sealed") {
+        return undefined;
+      }
+      const unfinalizedDrafts = Array.from(state.inference.drafts.values()).filter(
+        (draft) =>
+          !draft.providerExecuted && (draft.status === "streaming" || draft.status === "ended"),
+      );
+      if (unfinalizedDrafts.length === 0) {
+        return undefined;
+      }
+      let current = state;
+      for (const draft of unfinalizedDrafts) {
+        if (draft.status === "streaming") {
+          const ended = step(current.inference, {
+            type: "tool-params-end",
+            providerPartId: draft.providerPartId,
+          });
+          current = {
+            ...current,
+            inference: ended.next,
+            partsRecorded: current.partsRecorded + 1,
+          };
+          yield* interpretEmissions(
+            eventSink,
+            ended.emissions,
+            ended.next,
+            responseContextToParts(current.responseContext),
+          );
+        }
+        const syntheticPart = Response.makePart("tool-call", {
+          id: draft.providerPartId,
+          name: draft.toolName,
+          params: {},
+          providerExecuted: draft.providerExecuted,
+        });
+        const responseContext: ReadonlyArray<ResponseContextEntry> = [
+          ...current.responseContext,
+          { _tag: "ResponsePart", part: syntheticPart },
+        ];
+        const stepped = step(current.inference, {
+          type: "tool-call",
+          providerPartId: draft.providerPartId,
+          toolCallId: draft.toolCallId,
+          toolName: draft.toolName,
+          params: {},
+          providerExecuted: draft.providerExecuted,
+          validation: { _tag: "InvalidToolParams", message: error.message },
+        });
+        current = {
+          ...current,
+          inference: stepped.next,
+          partsRecorded: current.partsRecorded + 1,
+          responseContext,
+        };
+      }
+      const finished = step(current.inference, {
+        type: "finish",
+        finishReason: "tool-calls",
+      });
+      const terminal = yield* interpretEmissions(
+        eventSink,
+        finished.emissions,
+        finished.next,
+        responseContextToParts(current.responseContext),
+      );
+      return {
+        ...current,
+        inference: finished.next,
+        partsRecorded: current.partsRecorded + 1,
+        terminal: terminal ?? current.terminal,
+      } satisfies RunInferenceState;
+    });
+
   return {
     runInference: Effect.fn("agent.inference")(function* (input: RunInferenceInput) {
-      const languageModel = yield* models.resolve(input.modelSelection);
+      const normalizedSelection =
+        input.modelSelection === undefined
+          ? undefined
+          : (models.normalizeSelection?.(input.modelSelection) ?? input.modelSelection);
+      const languageModel = yield* models.resolve(normalizedSelection);
       const policy = yield* InferenceResilienceConfig;
       const inferenceIdentity = {
         runId: input.runId,
@@ -539,8 +642,8 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
         "eda.run.id": input.runId,
         "eda.turn.id": input.turnId,
         "eda.inference.id": input.inferenceId,
-        "eda.model.provider": input.modelSelection?.provider,
-        "eda.model.id": input.modelSelection?.modelId,
+        "eda.model.provider": normalizedSelection?.provider,
+        "eda.model.id": normalizedSelection?.modelId,
       });
       const initialState = initialRunInferenceState(inferenceIdentity);
       const stateRef = yield* Ref.make(initialState);
@@ -554,7 +657,7 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
         Effect.gen(function* () {
           const toolkit = yield* toolRegistry.getModelToolkit();
           const preparedPrompt =
-            models.preparePrompt?.(input.modelSelection, Prompt.make(input.prompt)) ??
+            models.preparePrompt?.(normalizedSelection, Prompt.make(input.prompt)) ??
             Prompt.make(input.prompt);
           const request: {
             prompt: Prompt.Prompt;
@@ -578,7 +681,7 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
                 hook({
                   ...inferenceIdentity,
                   sessionId: started.event.sessionId,
-                  modelSelection: input.modelSelection,
+                  modelSelection: normalizedSelection,
                   state: snapshot.reduced,
                   reducerStates: snapshot.reducerStates,
                   registry,
@@ -616,12 +719,14 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
             const attempt = yield* Ref.updateAndGet(attemptsRef, (count) => count + 1);
             yield* Ref.set(stateRef, initialState);
             const hasOutputRef = yield* Ref.make(false);
+            const activeToolkitRef = yield* Ref.make<EDAModelToolkit | undefined>(request.toolkit);
             const streamFor = (next: typeof request) =>
               (
                 languageModel.streamText({
                   prompt: next.prompt,
                   ...(next.toolChoice === undefined ? {} : { toolChoice: next.toolChoice }),
                   disableToolCallResolution: true,
+                  toolCallValidation: "deferred",
                   ...(next.toolkit === undefined ? {} : { toolkit: next.toolkit }),
                 } as never) as Stream.Stream<
                   Response.StreamPart<Record<string, never>>,
@@ -657,7 +762,7 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
                           ...inferenceIdentity,
                           attempt,
                           sessionId: started.event.sessionId,
-                          modelSelection: input.modelSelection,
+                          modelSelection: normalizedSelection,
                           state: snapshot.reduced,
                           reducerStates: snapshot.reducerStates,
                           registry,
@@ -669,6 +774,7 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
                         if (delta.wrapStream !== undefined) wrapped.push(delta.wrapStream);
                         replacement = delta.shortCircuit ?? replacement;
                       }
+                      yield* Ref.set(activeToolkitRef, next.toolkit);
                       return provider(next, wrapped, replacement);
                     }),
                   );
@@ -731,8 +837,13 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
                     if (part.type !== "response-metadata") {
                       yield* Ref.set(hasOutputRef, true);
                     }
-                    return yield* recordPart(input.eventSink, current, part, (next) =>
-                      Ref.set(stateRef, next),
+                    const activeToolkit = yield* Ref.get(activeToolkitRef);
+                    return yield* recordPart(
+                      input.eventSink,
+                      current,
+                      part,
+                      activeToolkit,
+                      (next) => Ref.set(stateRef, next),
                     ).pipe(Effect.tap((next) => Ref.set(stateRef, next)));
                   }),
               ),
@@ -749,6 +860,21 @@ const makeLiveInferenceRunner = Effect.gen(function* () {
                   !(error instanceof EDASessionStoreError),
                 (error) =>
                   Effect.gen(function* () {
+                    if (
+                      AiError.isAiError(error) &&
+                      error.reason._tag === "ToolParameterValidationError"
+                    ) {
+                      const latest = yield* Ref.get(stateRef);
+                      const recovered = yield* recoverMalformedToolCallDrafts(
+                        input.eventSink,
+                        latest,
+                        error,
+                      );
+                      if (recovered !== undefined) {
+                        yield* Ref.set(stateRef, recovered);
+                        return recovered;
+                      }
+                    }
                     const classified = classifyProviderFailure(error);
                     yield* Ref.set(failureClassRef, classified._tag);
                     const hasOutput = yield* Ref.get(hasOutputRef);
@@ -877,6 +1003,7 @@ const initialRunInferenceState = (identity: RunInferenceContext): RunInferenceSt
 const recordResponseContext = (
   entries: ReadonlyArray<ResponseContextEntry>,
   part: InferenceRunnerStreamPart,
+  stepInput: InferenceStepInput,
 ): ReadonlyArray<ResponseContextEntry> => {
   switch (part.type) {
     case "text-start":
@@ -889,8 +1016,24 @@ const recordResponseContext = (
       return upsertTextualResponseEntry(entries, "Reasoning", part.id, "", part.metadata);
     case "reasoning-delta":
       return upsertTextualResponseEntry(entries, "Reasoning", part.id, part.delta, part.metadata);
-    case "tool-call":
-      return part.providerExecuted ? entries : [...entries, { _tag: "ResponsePart", part }];
+    case "tool-call": {
+      if (part.providerExecuted) {
+        return entries;
+      }
+      const normalizedPart =
+        stepInput.type === "tool-call" &&
+        stepInput.validation._tag !== "ValidToolParams" &&
+        !isMetadataRecord(part.params)
+          ? Response.makePart("tool-call", {
+              id: part.id,
+              name: part.name,
+              params: {},
+              providerExecuted: part.providerExecuted,
+              metadata: part.metadata,
+            })
+          : part;
+      return [...entries, { _tag: "ResponsePart", part: normalizedPart }];
+    }
     case "tool-result":
       return entries;
     case "tool-params-start":
