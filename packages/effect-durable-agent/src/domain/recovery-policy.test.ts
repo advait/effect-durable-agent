@@ -6,6 +6,7 @@ import { initialReducedState, type MessageRecord } from "./reduced-state";
 import {
   defaultMaxConsecutiveRecoveries,
   isSessionRecoveryPlanEmpty,
+  normalizeMaxConsecutiveRecoveries,
   planSessionRecovery,
 } from "./recovery-policy";
 import { ResumePendingMessagesCommand, SubmitMessageCommand } from "../types/commands";
@@ -471,5 +472,81 @@ describe("planSessionRecovery", () => {
     expect(plan.completion).toMatchObject({ command: { commandId }, run: { runId } });
     expect(plan.exhaustion).toBeUndefined();
     expect(plan.continuation).toBeUndefined();
+  });
+
+  it("validates maxConsecutiveRecoveries and supports 0 with answered-run completion precedence", () => {
+    expect(normalizeMaxConsecutiveRecoveries(undefined)).toBe(defaultMaxConsecutiveRecoveries);
+    expect(normalizeMaxConsecutiveRecoveries(0)).toBe(0);
+    expect(normalizeMaxConsecutiveRecoveries(3)).toBe(3);
+
+    for (const invalid of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      1.5,
+    ]) {
+      expect(() => normalizeMaxConsecutiveRecoveries(invalid)).toThrow(RangeError);
+      expect(() =>
+        planSessionRecovery(initialReducedState, undefined, {
+          maxConsecutiveRecoveries: invalid,
+        }),
+      ).toThrow(RangeError);
+    }
+
+    const command = new SubmitMessageCommand({
+      commandId,
+      disposition: "queue",
+      content: [Prompt.textPart({ text: "queue" })],
+    });
+    const activeState = {
+      ...initialReducedState,
+      commands: new Map([[commandId, { commandId, command, startedSeq: seq(2) }]]),
+      runs: new Map([
+        [
+          runId,
+          {
+            runId,
+            commandIds: [commandId],
+            startedSeq: seq(3),
+            trace: makeEDARunTrace(),
+          },
+        ],
+      ]),
+      messages: new Map([userRecord(queued)]),
+      commandQueues: {
+        ...initialReducedState.commandQueues,
+        active: { commandId, runId },
+        pendingQueue: [queued],
+      },
+    };
+
+    const exhaustedAtZero = planSessionRecovery(activeState, undefined, {
+      maxConsecutiveRecoveries: 0,
+    });
+    expect(exhaustedAtZero.continuation).toBeUndefined();
+    expect(exhaustedAtZero.exhaustion).toMatchObject({
+      command: { commandId },
+      run: { runId },
+      inputMessageIds: [queuedMessageId],
+      consecutiveRecoveries: 0,
+    });
+
+    const answeredAtZero = planSessionRecovery(
+      activeState,
+      {
+        runId,
+        turnId,
+        inference: {
+          inferenceId: InferenceId.make("018f6bd5-2f2a-7b1e-bf2b-1f2e3d4c5b6a"),
+          completed: true,
+        },
+        toolDecisions: 0,
+      },
+      { maxConsecutiveRecoveries: 0 },
+    );
+    expect(answeredAtZero.completion).toMatchObject({ command: { commandId }, run: { runId } });
+    expect(answeredAtZero.exhaustion).toBeUndefined();
+    expect(answeredAtZero.continuation).toBeUndefined();
   });
 });

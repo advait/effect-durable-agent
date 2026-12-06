@@ -1627,6 +1627,180 @@ describe("SessionState control loop - recovery and queue policy", () => {
     );
     expect(afterPreGrantRestart.commands.get(commandId)?.consecutiveRecoveries).toBeUndefined();
   });
+
+  it("reaches recovery fixed point when recovery hits maxConsecutiveRecoveries with an unstarted pending steer, then exhausts on a second crash without progress", async () => {
+    const commandId = CommandId.make(COMMAND_ID);
+    const steerCommandId = CommandId.make(generatedId(501));
+    const userMessageId = MessageId.make(USER_MESSAGE_ID);
+    const steerMessageId = MessageId.make(generatedId(502));
+    const run1 = RunId.make(RUN_ID);
+    const steerCommand = new SubmitMessageCommand({
+      commandId: steerCommandId,
+      disposition: "steer",
+      content: [Prompt.textPart({ text: "pending unstarted steer" })],
+    });
+
+    // 1. With maxConsecutiveRecoveries = 1 and an active run + pending steer whose command has NOT
+    //    started yet, the first crash raises consecutiveRecoveries to 1. Startup recovery must NOT
+    //    die on the fixed-point check; the replacement run must execute with the steer and complete.
+    const firstRecoveryProgram = Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* EventFactory;
+        const sessionState = yield* SessionState;
+        const durableStore = yield* EDASessionStore;
+        yield* sessionState.appendDurableBatch([
+          yield* events.commandAdmitted({ command }),
+          yield* events.userMessageSubmitted({
+            commandId,
+            messageId: userMessageId,
+            disposition: "queue",
+            content: command.content,
+          }),
+          yield* events.commandStarted({ commandId }),
+          yield* events.runStarted({ runId: run1, commandIds: [commandId], modelSelection }),
+          // Steer admitted (pendingCommands + pendingSteers) but CommandStarted has not happened yet
+          yield* events.commandAdmitted({ command: steerCommand }),
+          yield* events.userMessageSubmitted({
+            commandId: steerCommandId,
+            messageId: steerMessageId,
+            disposition: "steer",
+            content: steerCommand.content,
+          }),
+        ]);
+
+        yield* sessionState.start({ modelSelection });
+        return yield* waitForCommitted(durableStore, hasCommandCompleted(commandId));
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          maxConsecutiveRecoveries: 1,
+          parts: Stream.make(
+            Response.makePart("text-delta", { id: "t1", delta: "recovered with steer" }),
+            Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+          ),
+        }),
+      ),
+    );
+
+    const recoveredCommitted = await Effect.runPromise(firstRecoveryProgram);
+    const recoveredContinuation = recoveredCommitted.find(
+      (e) => e.event.type === "RecoveryCompleted" && e.event.payload.continuation !== undefined,
+    );
+    expect(recoveredContinuation).toBeDefined();
+    const replacementRunId =
+      recoveredContinuation?.event.type === "RecoveryCompleted"
+        ? recoveredContinuation.event.payload.continuation?.replacementRunId
+        : undefined;
+    expect(replacementRunId).toBeDefined();
+    const replacementTurnStarted = recoveredCommitted.find(
+      (e) => e.event.type === "TurnStarted" && e.event.payload.runId === replacementRunId,
+    );
+    expect(
+      replacementTurnStarted?.event.type === "TurnStarted"
+        ? replacementTurnStarted.event.payload.inputMessageIds
+        : [],
+    ).toEqual([userMessageId, steerMessageId]);
+    expect(
+      recoveredCommitted.some(
+        (e) => e.event.type === "CommandCompleted" && e.event.payload.commandId === commandId,
+      ),
+    ).toBe(true);
+    expect(
+      recoveredCommitted.some(
+        (e) =>
+          e.event.type === "RunFailed" && e.event.payload.error.code === "run.recovery_exhausted",
+      ),
+    ).toBe(false);
+
+    // 2. If the replacement run crashes again with no forward progress (consecutiveRecoveries = 1
+    //    at maxConsecutiveRecoveries = 1), startup recovery exhausts cleanly without dying on
+    //    fixed-point verification and leaves the pending steer command runnable afterward.
+    const run2 = RunId.make(generatedId(510));
+    const secondCrashProgram = Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* EventFactory;
+        const sessionState = yield* SessionState;
+        const durableStore = yield* EDASessionStore;
+        yield* sessionState.appendDurableBatch([
+          yield* events.commandAdmitted({ command }),
+          yield* events.userMessageSubmitted({
+            commandId,
+            messageId: userMessageId,
+            disposition: "queue",
+            content: command.content,
+          }),
+          yield* events.commandStarted({ commandId }),
+          yield* events.runStarted({ runId: run1, commandIds: [commandId], modelSelection }),
+          yield* events.commandAdmitted({ command: steerCommand }),
+          yield* events.userMessageSubmitted({
+            commandId: steerCommandId,
+            messageId: steerMessageId,
+            disposition: "steer",
+            content: steerCommand.content,
+          }),
+          yield* events.runFailed({
+            runId: run1,
+            error: FailurePayload.make({
+              message: "run interrupted: runtime restarted before lifecycle completed",
+              code: "run.interrupted",
+              details: { runId: run1, recoverable: true },
+            }),
+          }),
+          yield* events.runStarted({ runId: run2, commandIds: [commandId], modelSelection }),
+          yield* events.recoveryCompleted({
+            trigger: "runtime-restart",
+            continuation: { commandId, interruptedRunId: run1, replacementRunId: run2 },
+          }),
+        ]);
+
+        yield* sessionState.start({ modelSelection });
+        return yield* waitForCommitted(durableStore, hasCommandCompleted(steerCommandId));
+      }),
+    ).pipe(
+      Effect.provide(
+        makeEdaTestLayer({
+          sessionId: SessionId.make(SESSION_ID),
+          maxConsecutiveRecoveries: 1,
+          parts: Stream.make(
+            Response.makePart("text-delta", { id: "t2", delta: "steer ran cleanly" }),
+            Response.makePart("finish", { reason: "stop", usage: usage(), response: undefined }),
+          ),
+        }),
+      ),
+    );
+
+    const exhaustedCommitted = await Effect.runPromise(secondCrashProgram);
+    expect(
+      exhaustedCommitted.some(
+        (e) =>
+          e.event.type === "RunFailed" &&
+          e.event.payload.runId === run2 &&
+          e.event.payload.error.code === "run.recovery_exhausted",
+      ),
+    ).toBe(true);
+    expect(
+      exhaustedCommitted.some(
+        (e) =>
+          e.event.type === "CommandFailed" &&
+          e.event.payload.commandId === commandId &&
+          e.event.payload.error.code === "run.recovery_exhausted",
+      ),
+    ).toBe(true);
+    expect(
+      exhaustedCommitted.some(
+        (e) => e.event.type === "CommandCompleted" && e.event.payload.commandId === steerCommandId,
+      ),
+    ).toBe(true);
+  });
+
+  it("validates maxConsecutiveRecoveries eagerly in SessionState.live", () => {
+    for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5]) {
+      expect(() => SessionState.live({ maxConsecutiveRecoveries: invalid })).toThrow(RangeError);
+    }
+    expect(() => SessionState.live({ maxConsecutiveRecoveries: 0 })).not.toThrow();
+  });
 });
 
 const expectFailure = <A, E>(exit: Exit.Exit<A, E>, message: string) => {

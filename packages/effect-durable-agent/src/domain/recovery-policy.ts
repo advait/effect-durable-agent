@@ -22,6 +22,15 @@ import { interpretLegacyAttemptForReduction } from "../types/events/durable";
 /** Default consecutive startup-recovery cap before failing a command terminally. */
 export const defaultMaxConsecutiveRecoveries = 5;
 
+/** Validate and default `maxConsecutiveRecoveries`, rejecting non-integer or negative values. */
+export const normalizeMaxConsecutiveRecoveries = (value: number | undefined): number => {
+  if (value === undefined) return defaultMaxConsecutiveRecoveries;
+  if (!Number.isInteger(value) || value < 0) {
+    throw new RangeError("maxConsecutiveRecoveries must be a non-negative integer");
+  }
+  return value === 0 ? 0 : value;
+};
+
 export interface SessionRecoveryPolicyOptions {
   /** Maximum consecutive startup recoveries without forward progress before failing terminally. */
   readonly maxConsecutiveRecoveries?: number;
@@ -171,8 +180,9 @@ export const planSessionRecovery = (
   options?: SessionRecoveryPolicyOptions,
 ): SessionRecoveryPlan => {
   const recoverable = classifyRecoverableWork(state);
-  const maxConsecutiveRecoveries =
-    options?.maxConsecutiveRecoveries ?? defaultMaxConsecutiveRecoveries;
+  const maxConsecutiveRecoveries = normalizeMaxConsecutiveRecoveries(
+    options?.maxConsecutiveRecoveries,
+  );
   const pendingCommandsById = new Set(
     state.commandQueues.pendingCommands.map((command) => command.commandId),
   );

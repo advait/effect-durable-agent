@@ -878,7 +878,7 @@ export const foldFrameworkBatch = (
           terminal: { _tag: "Completed", seq } as CommandTerminal,
         }));
         pruneSupersededRecoveryAttempts(
-          { runs, recoveryContinuations, turns, inferences, messages },
+          { runs, recoveryContinuations, turns, inferences, toolCalls, messages },
           commandId,
           undefined,
           undefined,
@@ -895,7 +895,7 @@ export const foldFrameworkBatch = (
           terminal: { _tag: "Failed", seq, error } as CommandTerminal,
         }));
         pruneSupersededRecoveryAttempts(
-          { runs, recoveryContinuations, turns, inferences, messages },
+          { runs, recoveryContinuations, turns, inferences, toolCalls, messages },
           commandId,
           undefined,
           undefined,
@@ -1465,7 +1465,7 @@ export const foldFrameworkBatch = (
             }),
           );
           pruneSupersededRecoveryAttempts(
-            { runs, recoveryContinuations, turns, inferences, messages },
+            { runs, recoveryContinuations, turns, inferences, toolCalls, messages },
             continuation.commandId,
             continuation.interruptedRunId,
             continuation.replacementRunId,
@@ -1555,16 +1555,21 @@ interface MutableReplayMaps {
   readonly compactions: BatchMap<CompactionId, CompactionRecord>;
 }
 
+const maxRetainedInterruptedRunsPerCommand = 32;
+
 /**
- * Drop strictly earlier superseded `run.interrupted` attempts for `commandId` while retaining the
- * most recent predecessor (`keepInterruptedRunId` or latest by `startedSeq`) so same-batch metrics,
- * diagnostics, and deferred-grant predecessor lookups remain intact. Never prunes runs that
- * produced completed turns, committed assistant messages, or active legacy targeted steers.
+ * Drop superseded `run.interrupted` attempts for `commandId` beyond the recent retention window
+ * (`maxRetainedInterruptedRunsPerCommand = 32`) while keeping `keepInterruptedRunId`,
+ * `keepReplacementRunId`, and any pending deferred-recovery predecessor intact so lagging sink
+ * catch-up batches, diagnostics, and predecessor lookups remain accurate. Never prunes runs that
+ * own non-failed turns, non-failed inferences, tool calls, turns referenced by any message
+ * (`consumedTurnId` or `turnId`), assistant or partial assistant messages, or active targeted
+ * legacy steers.
  */
 const pruneSupersededRecoveryAttempts = (
   maps: Pick<
     MutableReplayMaps,
-    "runs" | "recoveryContinuations" | "turns" | "inferences" | "messages"
+    "runs" | "recoveryContinuations" | "turns" | "inferences" | "toolCalls" | "messages"
   >,
   commandId: CommandId,
   keepInterruptedRunId?: RunId,
@@ -1581,21 +1586,19 @@ const pruneSupersededRecoveryAttempts = (
       interruptedRuns.push(run);
     }
   }
-  if (interruptedRuns.length === 0) return;
+  if (interruptedRuns.length <= maxRetainedInterruptedRunsPerCommand) return;
 
-  let retainedRunId = keepInterruptedRunId;
-  if (retainedRunId === undefined) {
-    let latestSeq = -1;
-    for (const run of interruptedRuns) {
-      if (Number(run.startedSeq) >= latestSeq) {
-        latestSeq = Number(run.startedSeq);
-        retainedRunId = run.runId;
-      }
-    }
-  }
+  interruptedRuns.sort(
+    (left, right) =>
+      Number(right.startedSeq) - Number(left.startedSeq) || right.runId.localeCompare(left.runId),
+  );
 
   const protectedRunIds = new Set<RunId>();
-  if (retainedRunId !== undefined) protectedRunIds.add(retainedRunId);
+  for (let index = 0; index < maxRetainedInterruptedRunsPerCommand; index += 1) {
+    const run = interruptedRuns[index];
+    if (run !== undefined) protectedRunIds.add(run.runId);
+  }
+  if (keepInterruptedRunId !== undefined) protectedRunIds.add(keepInterruptedRunId);
   if (keepReplacementRunId !== undefined) protectedRunIds.add(keepReplacementRunId);
   if (pendingRecoveryInterruptedRunId !== undefined) {
     protectedRunIds.add(pendingRecoveryInterruptedRunId);
@@ -1610,22 +1613,59 @@ const pruneSupersededRecoveryAttempts = (
   if (candidateIds.size === 0) return;
 
   for (const turn of maps.turns.value.values()) {
-    if (candidateIds.has(turn.runId) && turn.terminal?._tag === "Completed") {
+    if (candidateIds.has(turn.runId) && turn.terminal?._tag !== "Failed") {
       candidateIds.delete(turn.runId);
     }
   }
   if (candidateIds.size === 0) return;
 
+  for (const inference of maps.inferences.value.values()) {
+    if (inference.terminal?._tag === "Failed") continue;
+    candidateIds.delete(inference.runId);
+    const turnRunId = maps.turns.get(inference.turnId)?.runId;
+    if (turnRunId !== undefined) candidateIds.delete(turnRunId);
+  }
+  if (candidateIds.size === 0) return;
+
+  for (const toolCall of maps.toolCalls.value.values()) {
+    const decision = toolCall.decision;
+    if (decision === undefined) continue;
+    candidateIds.delete(decision.runId);
+    const turnRunId = maps.turns.get(decision.turnId)?.runId;
+    if (turnRunId !== undefined) candidateIds.delete(turnRunId);
+  }
+  if (candidateIds.size === 0) return;
+
   for (const message of maps.messages.value.values()) {
-    if (message._tag === "Assistant" && candidateIds.has(message.runId)) {
-      candidateIds.delete(message.runId);
-    } else if (
-      message._tag === "Steering" &&
-      message.consumedSeq === undefined &&
-      message.cancelledSeq === undefined &&
-      candidateIds.has(message.runId)
-    ) {
-      candidateIds.delete(message.runId);
+    switch (message._tag) {
+      case "Assistant":
+      case "AssistantPartial": {
+        candidateIds.delete(message.runId);
+        const turnRunId = maps.turns.get(message.turnId)?.runId;
+        if (turnRunId !== undefined) candidateIds.delete(turnRunId);
+        const inferenceRunId = maps.inferences.get(message.inferenceId)?.runId;
+        if (inferenceRunId !== undefined) candidateIds.delete(inferenceRunId);
+        break;
+      }
+      case "User": {
+        if (message.consumedTurnId !== undefined) {
+          const turnRunId = maps.turns.get(message.consumedTurnId)?.runId;
+          if (turnRunId !== undefined) candidateIds.delete(turnRunId);
+        }
+        break;
+      }
+      case "Steering": {
+        if (message.consumedTurnId !== undefined) {
+          const turnRunId = maps.turns.get(message.consumedTurnId)?.runId;
+          if (turnRunId !== undefined) candidateIds.delete(turnRunId);
+        }
+        if (message.consumedSeq === undefined && message.cancelledSeq === undefined) {
+          candidateIds.delete(message.runId);
+        }
+        break;
+      }
+      case "System":
+        break;
     }
   }
   if (candidateIds.size === 0) return;
@@ -1633,13 +1673,15 @@ const pruneSupersededRecoveryAttempts = (
   for (const runId of candidateIds) {
     maps.runs.delete(runId);
   }
+  const deletedTurnIds = new Set<TurnId>();
   for (const [turnId, turn] of maps.turns.value) {
-    if (candidateIds.has(turn.runId) && turn.terminal?._tag === "Failed") {
+    if (candidateIds.has(turn.runId)) {
       maps.turns.delete(turnId);
+      deletedTurnIds.add(turnId);
     }
   }
   for (const [inferenceId, inference] of maps.inferences.value) {
-    if (candidateIds.has(inference.runId) && inference.terminal?._tag === "Failed") {
+    if (candidateIds.has(inference.runId) || deletedTurnIds.has(inference.turnId)) {
       maps.inferences.delete(inferenceId);
     }
   }
