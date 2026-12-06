@@ -10,6 +10,7 @@ import type { DurableObjectTranscriptOptions } from "./durable-object-transcript
 export interface DurableObjectSqlCursor<Row> {
   readonly one: () => Row;
   readonly toArray: () => Array<Row>;
+  readonly [Symbol.iterator]?: () => Iterator<Row>;
 }
 
 /** Minimal synchronous SQL executor surface used by Cloudflare Durable Object storage. */

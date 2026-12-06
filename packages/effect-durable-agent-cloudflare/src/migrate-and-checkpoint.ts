@@ -30,6 +30,8 @@ export interface EDAMigrationCheckpointResult {
   readonly elapsedMs: number;
 }
 
+const maxMigrationCheckpointAttempts = 5;
+
 /** Upgrade and checkpoint one journal using storage alone, including unfinished runs. */
 export const migrateAndCheckpointDurableObject = (input: {
   readonly storage: DurableObjectSessionStorage;
@@ -50,7 +52,7 @@ export const migrateAndCheckpointDurableObject = (input: {
       [frameworkReducedStateReducerName, frameworkReducedStateReducerSchemaVersion] as const,
       ...reducers.map((reducer) => [reducer.name, reducerSchemaVersion(reducer)] as const),
     ];
-    for (;;) {
+    for (let attempt = 0; attempt < maxMigrationCheckpointAttempts; attempt += 1) {
       const { headSeq, current } = yield* Effect.try({
         try: () => {
           const headSeq = log.head();
@@ -97,6 +99,9 @@ export const migrateAndCheckpointDurableObject = (input: {
       });
       if (saved) return result("migrated", checkpoints.length);
     }
+    return yield* new EDASessionStoreError({
+      message: `saving migration checkpoints: concurrent appends prevented checkpointing after ${maxMigrationCheckpointAttempts} attempts`,
+    });
   }).pipe(Effect.withSpan("agent.storage.migrate_and_checkpoint"));
   return input.trace?.parent
     ? operation.pipe(Effect.withParentSpan(toEdaExternalSpan(input.trace.parent)))
