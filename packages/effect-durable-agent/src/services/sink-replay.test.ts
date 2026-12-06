@@ -23,7 +23,8 @@ import { EDARuntime } from "./runtime";
 import { makeEDARuntimeLayer } from "./runtime-layer";
 import { SessionState } from "./session-state";
 import { makeEdaExportingTracer, type EDAExportedSpan } from "./tracing";
-import { durablePosition, EventId, SequenceNumber, SessionId } from "../types/core";
+import { StopTurnCommand } from "../types/commands";
+import { CommandId, durablePosition, EventId, SequenceNumber, SessionId } from "../types/core";
 import { durableEventEnvelope } from "../types/events/durable";
 import {
   DurableEventEnvelope,
@@ -117,6 +118,7 @@ const harness = (
     readonly store: Layer.Layer<EDASessionStore>;
     readonly checkpoints: Layer.Layer<SinkCheckpointStore>;
   } = { store: seededStore, checkpoints: SinkCheckpointStore.InMemory },
+  reducers: ReadonlyArray<EDAReducer> = [counter, history],
 ) => {
   const store = Layer.effect(
     EDASessionStore,
@@ -137,7 +139,7 @@ const harness = (
     LiveEventBus.Noop,
     durable.checkpoints,
     EDAKeepAlive.Noop,
-    EDAReducerRegistry.Live([counter, history]),
+    EDAReducerRegistry.Live(reducers),
     EventFactory.Live.pipe(Layer.provide(Layer.merge(session, ids))),
   );
   return EDASinkRegistry.Live(sinks).pipe(Layer.provideMerge(dependencies));
@@ -153,6 +155,162 @@ const waitFor = (test: () => Effect.Effect<boolean, EDASessionStoreError>) =>
   });
 
 describe("paged sink startup replay", () => {
+  makeMethods(it).effect(
+    "looks up a pruned StopTurn in its rebase batch and from storage in the following batch",
+    () => {
+      const id = CommandId.make(sequentialUuidV7(10));
+      const admission = DurableEventEnvelope.make({
+        ...event(1),
+        type: "CommandAdmitted",
+        payload: { command: new StopTurnCommand({ commandId: id }) },
+      });
+      const completion = DurableEventEnvelope.make({
+        ...event(2),
+        type: "CommandCompleted",
+        payload: { commandId: id },
+      });
+      const expected = reduceCommittedEvents(
+        [admission, completion].map((event, i) => ({
+          event,
+          position: durablePosition(SequenceNumber.make(i + 1)),
+        })),
+      ).commands.get(id);
+      const reads: CommandId[] = [];
+      const sink = EDASink.make({
+        name: "stop",
+        durable: {
+          process: (batch, ctx) =>
+            Effect.gen(function* () {
+              assert.isUndefined(batch.stateAfter.commands.get(id));
+              assert.deepStrictEqual(yield* ctx.lookupCommand(id), expected);
+            }),
+        },
+      });
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const registry = yield* EDASinkRegistry;
+          yield* registry.startSinkRunners({
+            initialProjection: projectionAt(3),
+            scope: yield* Effect.scope,
+            appendDurableBatch: unexpected,
+            publishEphemeral: unexpected,
+          });
+          const cursor = yield* SinkCheckpointStore;
+          yield* waitFor(() =>
+            cursor.load(EDASinkName.make("stop")).pipe(Effect.map((c) => c.afterSeq === 3)),
+          );
+          assert.deepStrictEqual(reads, []);
+          const store = yield* EDASessionStore;
+          yield* store.append({ entries: [{ event: event(4) }] });
+          yield* registry.notifyDurableHeadAdvanced(SequenceNumber.make(4));
+          yield* waitFor(() =>
+            cursor.load(EDASinkName.make("stop")).pipe(Effect.map((c) => c.afterSeq === 4)),
+          );
+          assert.deepStrictEqual(reads, [id]);
+        }),
+      ).pipe(
+        Effect.provide(
+          harness(
+            [sink],
+            (store) => ({
+              ...store,
+              loadCommandRecord: (commandId) => {
+                reads.push(commandId);
+                return store.loadCommandRecord(commandId);
+              },
+            }),
+            {
+              store: EDASessionStore.InMemorySeeded(sessionId, [admission, completion, event(3)]),
+              checkpoints: SinkCheckpointStore.InMemory,
+            },
+          ),
+        ),
+      );
+    },
+  );
+
+  makeMethods(it).effect("hydrates and folds only the slices used by lagging sinks", () => {
+    const loads: string[] = [];
+    let folds = 0;
+    const a = EDAReducer.make({
+      ...counter,
+      name: "a",
+      reduce: (n: number) => {
+        folds++;
+        return n + 1;
+      },
+    });
+    const b = EDAReducer.make({
+      ...counter,
+      name: "b",
+      reduce: () => {
+        throw new Error("unrequested reducer b");
+      },
+    });
+    const sinks = [[], ["a"]].map((slices, i) =>
+      EDASink.make({
+        name: `scoped.${i}`,
+        slices,
+        durable: {
+          process: (batch) =>
+            Effect.sync(() => {
+              assert.deepStrictEqual([...batch.reducerStates.keys()], slices);
+              if (i === 1) assert.strictEqual(batch.reducerStates.get("a"), batch.throughSeq);
+              assert.strictEqual(batch.stateAfter.lastSeq, batch.throughSeq);
+            }),
+        },
+      }),
+    );
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* EDASessionStore;
+        yield* store.saveReducerCheckpoint({
+          name: "a",
+          schemaVersion: 1,
+          throughSeq: SequenceNumber.make(16),
+          payload: 16,
+          updatedAtMs: 1,
+        });
+        const cp = yield* SinkCheckpointStore;
+        for (const sink of sinks)
+          yield* cp.commit(EDASinkName.make(sink.name), SequenceNumber.make(64), undefined);
+        const registry = yield* EDASinkRegistry;
+        yield* registry.startSinkRunners({
+          initialProjection: projectionAt(132),
+          scope: yield* Effect.scope,
+          appendDurableBatch: unexpected,
+          publishEphemeral: unexpected,
+        });
+        yield* store.append({ entries: [{ event: event(133) }] });
+        yield* registry.notifyDurableHeadAdvanced(SequenceNumber.make(133));
+        for (const sink of sinks)
+          yield* waitFor(() =>
+            cp.load(EDASinkName.make(sink.name)).pipe(Effect.map((c) => c.afterSeq === 133)),
+          );
+        assert.deepStrictEqual(
+          loads.filter((n) => n === "a" || n === "b"),
+          ["a"],
+        );
+        assert.strictEqual(folds, 117);
+      }),
+    ).pipe(
+      Effect.provide(
+        harness(
+          sinks,
+          (store) => ({
+            ...store,
+            loadReducerCheckpoint: (name) => {
+              loads.push(name);
+              return store.loadReducerCheckpoint(name);
+            },
+          }),
+          undefined,
+          [a, b],
+        ),
+      ),
+    );
+  });
+
   for (const cursor of [0, 16, 127, 132]) {
     makeMethods(it).effect(
       `delivers raw wildcard events after cursor ${cursor} without hydration`,

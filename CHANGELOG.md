@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- SQLite migration 5 backfills event keys in place. New event facts over 1,000,000 UTF-8 bytes use chunk rows up to a 16,000,000-byte logical limit. The WebSocket protocol and v8 framework checkpoints remain compatible.
+- Stores support indexed type and entity queries. Sinks can select reducer slices and look up commands after a context rebase. Applications can compose reducer slices and command families with Effect atoms.
+- Inference middleware can transform or supply the stream for each retry. `defineEDATool` shares one schema declaration between the model and the tool handler.
+- Cloudflare hosts can upgrade storage and refresh checkpoints with `migrateAndCheckpoint` without starting the session runtime. WebSocket decode failures log structural diagnostics.
+
 ## 0.6.0
 
 Minor release. Zero-migration reactive state-slice store over `effect/reactivity`, composable policy and inference middleware, opt-in warm-runtime Watchdog recycling, typed sink halt and single-transaction staged commits, lazy paginated reconnect replay, and read-only Durable Object SQLite snapshot export/restore. No SQLite schema migration (remains v4) or checkpoint version bump (remains v8).

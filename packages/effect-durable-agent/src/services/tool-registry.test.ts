@@ -1,3 +1,4 @@
+import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -10,6 +11,9 @@ import { CommittedDurableEvent } from "./session-store";
 import {
   EDAToolRegistry,
   EDACurrentToolExecutionContext,
+  defineEDATool,
+  makeEDAToolRegistryFromDefinitions,
+  ToolRecovery,
   makeEDAToolkit,
   type EDAModelToolkit,
   type EDAToolExecutionContext,
@@ -42,6 +46,29 @@ const LookupTool = Tool.make("lookup", {
 });
 
 describe("EDAToolRegistry", () => {
+  it("decodes parameters, supplies context and encodes the result from a single definition", async () => {
+    const read = defineEDATool({
+      name: "read",
+      parameters: Schema.Struct({ n: Schema.NumberFromString }),
+      success: Schema.NumberFromString,
+      annotations: Context.make(ToolRecovery, "reinvoke"),
+      execute: (params, ctx) =>
+        Effect.gen(function* () {
+          expect(yield* EDACurrentToolExecutionContext).toBe(ctx);
+          return params.n + 1;
+        }),
+    });
+    const registry = makeEDAToolRegistryFromDefinitions([read]);
+    const toolkit = await Effect.runPromise(registry.getModelToolkit());
+    expect(Context.get(read.tool.annotations, ToolRecovery)).toBe("reinvoke");
+    expect(toolkit?.tools.read).toBe(read.tool);
+    await expect(
+      Effect.runPromise(registry.execute("read", { n: "3" }, toolContext)),
+    ).resolves.toBe("4");
+    await expect(
+      Effect.runPromise(registry.execute("read", { n: null }, toolContext)),
+    ).rejects.toThrow();
+  });
   it("uses an Effect Toolkit as the provider-visible and executable tool source", async () => {
     const toolkit = Effect.runSync(
       makeEDAToolkit([LookupTool.addDependency(EDACurrentToolExecutionContext)], {

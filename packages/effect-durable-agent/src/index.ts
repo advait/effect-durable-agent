@@ -18,12 +18,21 @@ export {
   type RunBudget,
   type RunBudgets,
 } from "./services/session-atoms";
-export { EDACurrentToolExecutionContext } from "./services/tool-registry";
+export {
+  EDACurrentToolExecutionContext,
+  defineEDATool,
+  makeEDAToolRegistryFromDefinitions,
+  ToolRecovery,
+  type EDAToolExecutionContext,
+  type EDAToolRegistryShape,
+} from "./services/tool-registry";
 export {
   EDAInferenceMiddleware,
   EDAPolicyMiddleware,
   type EDADispatchDecision,
   type EDAInferenceContext,
+  type EDAInferenceAttemptContext,
+  type EDAInferenceAttemptTransform,
   type EDAInferenceStream,
   type EDAInferenceTransform,
   type EDAMiddlewareContext,
@@ -33,4 +42,11 @@ export {
   type EDATurnContinuation,
   type EDATurnContinuationContext,
 } from "./services/middleware";
-export { EDASink, type EDASinkHalt } from "./services/sink-registry";
+export type {
+  EDAEventKey,
+  EDAEventKeyExtractor,
+  EDACommittedEventQueryOptions,
+  QueryEventsByKeyInput,
+  QueryEventsByTypeInput,
+} from "./services/session-store";
+export { EDASink, EDASinkName, type EDASinkHalt } from "./services/sink-registry";

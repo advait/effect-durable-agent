@@ -39,6 +39,9 @@ export interface DurableObjectSessionStorage {
  * is fixed at layer construction and not a method parameter.
  */
 export interface DurableObjectSessionStoreOptions {
+  readonly eventKeyExtractors?:
+    | ReadonlyArray<import("effect-durable-agent/services/session-store").EDAEventKeyExtractor>
+    | undefined;
   readonly sessionId: SessionId;
   readonly storage: DurableObjectSessionStorage;
   /**

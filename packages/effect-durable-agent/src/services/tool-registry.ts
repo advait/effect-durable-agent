@@ -11,7 +11,11 @@ import { DurableEventEnvelope, ToolName } from "../types/events";
 import type { EDADecider, EDADeciderError, EDADeciderOutcome } from "./decider";
 import type { SessionCommandAdmissionConflict } from "./session-admission";
 import type { EDASessionSnapshot } from "./session-query";
-import type { CommittedDurableEvent, EDASessionStoreError } from "./session-store";
+import type {
+  CommittedDurableEvent,
+  EDACommittedEventQueryOptions,
+  EDASessionStoreError,
+} from "./session-store";
 
 /**
  * What startup recovery does with a call to this tool that had started when the runtime died.
@@ -59,7 +63,7 @@ export interface EDAToolExecutionContext {
   /** Read typed facts from this session journal, optionally only those after `afterSeq`. */
   readonly queryEvents: <E extends DurableEventEnvelope>(
     schema: Schema.Codec<E, unknown, never, never>,
-    options?: { readonly limit?: number; readonly afterSeq?: SequenceNumber },
+    options?: EDACommittedEventQueryOptions,
   ) => Effect.Effect<ReadonlyArray<CommittedDurableEvent<E>>, EDASessionStoreError>;
   /** Session identity fixed for this runtime instance. */
   readonly sessionId: SessionId;
@@ -136,6 +140,71 @@ export const makeEDAToolkit = <const Tools extends ReadonlyArray<Tool.Any>>(
     Effect.map((withHandlers) => withHandlers as unknown as EDAModelToolkit),
   );
 };
+
+interface EDAToolDefinition<R> {
+  readonly name: string;
+  readonly tool: Tool.Any;
+  handler(params: unknown): Effect.Effect<unknown, unknown, R | EDACurrentToolExecutionContext>;
+}
+
+/** Declare the provider schema, annotations and typed executor together. Toolkit.handle owns decoding. */
+export const defineEDATool = <
+  const Name extends string,
+  P extends Schema.Codec<unknown, unknown, never, never>,
+  S extends Schema.Codec<unknown, unknown, never, never> = typeof Schema.Unknown,
+  E = never,
+  R = never,
+>(input: {
+  readonly name: Name;
+  readonly description?: string;
+  readonly parameters: P;
+  readonly success?: S;
+  readonly annotations?: Context.Context<never>;
+  readonly execute: (
+    params: P["Type"],
+    context: EDAToolExecutionContext,
+  ) => Effect.Effect<NoInfer<S["Type"]>, E, R>;
+}) => {
+  const tool = Tool.make(input.name, {
+    parameters: input.parameters,
+    description: input.description,
+    success: input.success ?? Schema.Unknown,
+    failure: Schema.Unknown,
+    dependencies: [EDACurrentToolExecutionContext],
+  });
+  return {
+    name: input.name,
+    tool: input.annotations === undefined ? tool : tool.annotateMerge(input.annotations),
+    handler: (params: P["Type"]) =>
+      Effect.flatMap(EDACurrentToolExecutionContext, (ctx) => input.execute(params, ctx)),
+  };
+};
+
+/** Supply any app services required by the handlers once, when constructing the registry. */
+export function makeEDAToolRegistryFromDefinitions<R = never>(
+  definitions: ReadonlyArray<EDAToolDefinition<R>>,
+  ...args: [Exclude<R, EDACurrentToolExecutionContext>] extends [never]
+    ? [options?: { readonly context?: Context.Context<R> }]
+    : [options: { readonly context: Context.Context<Exclude<R, EDACurrentToolExecutionContext>> }]
+): EDAToolRegistryShape {
+  if (definitions.length === 0) return makeToolRegistry(undefined);
+  const handlers = Object.fromEntries(definitions.map((def) => [def.name, def.handler]));
+  if (Object.keys(handlers).length !== definitions.length)
+    throw new Error("Duplicate EDA tool name");
+  const toolkit = makeEDAToolkit(
+    definitions.map((def) => def.tool),
+    handlers,
+  );
+  const registry = makeToolRegistry(
+    Effect.runSync(toolkit.pipe(Effect.provideContext(args[0]?.context ?? Context.empty()))),
+  );
+  // Inference commits the wire representation. Toolkit.handle decodes it at execution,
+  // including after eviction when only the durable ToolCallCreated params are available.
+  const wire = new Map(
+    definitions.map((def) => [def.name, Schema.toEncoded(def.tool.parametersSchema)]),
+  );
+  return { ...registry, getParamsSchema: (name) => Effect.succeed(wire.get(name)) };
+}
 
 const makeToolRegistry = (toolkit: EDAModelToolkit | undefined): EDAToolRegistryShape => ({
   getParamsSchema: (toolName) => Effect.succeed(toolkit?.tools[toolName]?.parametersSchema),

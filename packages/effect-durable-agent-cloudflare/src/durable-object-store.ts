@@ -29,6 +29,7 @@ import {
   contextRebasedEventType,
   decodeDurableEventSync,
   effectDurableAgentNamespace,
+  maxAppEventBytes,
   steeringMessageQueuedEventType,
   summaryCreatedEventType,
   systemMessageCommittedEventType,
@@ -40,6 +41,15 @@ import {
   DurableAppendEntry,
   EDASessionStore,
   EDASessionStoreError,
+  commandRecordFromEvents,
+  frameworkEventKeys,
+  frameworkKeyEventTypes,
+  toolCreationFamily,
+  queryLimit,
+  type EDAEventKeyExtractor,
+  type EDAEventKey,
+  type QueryEventsByTypeInput,
+  type QueryEventsByKeyInput,
   type EDAReducerCheckpoint,
   type FindEventByDedupeKeyInput,
   type EDASessionStoreShape,
@@ -81,12 +91,35 @@ interface DurableObjectEventRow {
   readonly created_at_ms: number;
   readonly trace_json: string;
   readonly fact_json: string;
+  readonly body_json?: string | null;
   readonly dedupe_key: string | null;
 }
 
 /** Every `_eda_event_log` column a committed event is rebuilt from. */
 const eventLogColumns =
   "seq, event_id, namespace, type, schema_version, created_at_ms, trace_json, fact_json, dedupe_key";
+
+const contextMessageEventTypes = new Set<string>([
+  systemMessageCommittedEventType,
+  userMessageCommittedEventType,
+  steeringMessageQueuedEventType,
+  assistantMessageCommittedEventType,
+  assistantMessageImportedEventType,
+  assistantPartialCommittedEventType,
+]);
+
+// Fetch sidecars for the bounded page in the same statement. CASE only visits
+// the sidecar index used by the current framework event's encoding.
+const eventLogWithBodies = `SELECT ${eventLogColumns},
+  CASE WHEN namespace = '${effectDurableAgentNamespace}' THEN CASE
+    WHEN type IN (${Array.from(contextMessageEventTypes, (type) => `'${type}'`).join(",")})
+      THEN (SELECT payload_json FROM _eda_context_messages WHERE context_seq = e.seq)
+    WHEN type = '${commandAdmittedEventType}'
+      THEN (SELECT payload_json FROM _eda_command_inputs WHERE admitted_seq = e.seq)
+    WHEN type = '${summaryCreatedEventType}'
+      THEN (SELECT payload_json FROM _eda_context_summaries WHERE created_seq = e.seq)
+  END END AS body_json
+  FROM _eda_event_log e`;
 
 interface DurableObjectEventHeadRow {
   readonly head: number | null;
@@ -135,6 +168,135 @@ const durableObjectBuilderFailuresSchemaVersion = 3;
 /** Forward migration adding app dedupe keys, unique per `(namespace, type, dedupe_key)`. */
 const durableObjectDedupeKeySchemaVersion = 4;
 
+export const durableObjectEventKeysAndChunksSchemaVersion = 5;
+export const durableObjectEventChunkThresholdBytes = 1_000_000;
+export const durableObjectEventLogicalCapBytes = maxAppEventBytes;
+// JSON.stringify never emits leading whitespace. Even an app fact shaped exactly
+// like this marker stays distinguishable, while SQLite's JSON functions can read every row.
+const chunkPrefix = '\n{"$edaChunkedPayload":1,"chunks":';
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+const encodeFact = (value: unknown) => {
+  const json = JSON.stringify(value);
+  if (json === undefined) throw new Error("_eda_event_log.fact_json is not JSON serializable");
+  if (json.length <= durableObjectEventChunkThresholdBytes / 3) return { factJson: json };
+  const bytes = encoder.encode(json);
+  if (bytes.length <= durableObjectEventChunkThresholdBytes) return { factJson: json };
+  if (bytes.length > durableObjectEventLogicalCapBytes)
+    throw new Error(
+      `_eda_event_log.fact_json exceeds hard cap of ${durableObjectEventLogicalCapBytes} bytes`,
+    );
+  const chunks: string[] = [];
+  for (let start = 0; start < bytes.length;) {
+    let end = Math.min(bytes.length, start + durableObjectEventChunkThresholdBytes);
+    while (end < bytes.length && ((bytes[end] ?? 0) & 0xc0) === 0x80) end--;
+    chunks.push(decoder.decode(bytes.subarray(start, end)));
+    start = end;
+  }
+  return { factJson: chunkPrefix + chunks.length + "}", chunks };
+};
+
+const storedFact = (
+  sql: DurableObjectSqlStorage,
+  row: Pick<DurableObjectEventRow, "seq" | "fact_json">,
+): string => {
+  if (!row.fact_json.startsWith(chunkPrefix)) return row.fact_json;
+  const count = Number(row.fact_json.slice(chunkPrefix.length, -1));
+  const chunks = sql
+    .exec<{ chunk_index: number; chunk_text: string }>(
+      "SELECT chunk_index, chunk_text FROM _eda_event_payload_chunks WHERE seq = ? ORDER BY chunk_index",
+      row.seq,
+    )
+    .toArray();
+  if (count <= 0 || chunks.length !== count || chunks.some((chunk, i) => chunk.chunk_index !== i))
+    throw new Error(`Incomplete event payload at seq ${row.seq}`);
+  return chunks.map((chunk) => chunk.chunk_text).join("");
+};
+
+const readToolCreation = (sql: DurableObjectSqlStorage, id: string) => {
+  const row = sql
+    .exec<Pick<DurableObjectEventRow, "seq" | "fact_json">>(
+      "SELECT e.seq, e.fact_json FROM _eda_event_keys k JOIN _eda_event_log e ON k.seq=e.seq WHERE k.family=? AND k.entity_key=? ORDER BY k.seq DESC LIMIT 1",
+      toolCreationFamily,
+      id,
+    )
+    .toArray()[0];
+  return row === undefined ? undefined : JSON.parse(storedFact(sql, row));
+};
+
+const writeKeys = (sql: DurableObjectSqlStorage, bindings: ReadonlyArray<string | number>) => {
+  // Cloudflare accepts up to 100 bound parameters per statement.
+  for (let i = 0; i < bindings.length; i += 99) {
+    const page = bindings.slice(i, i + 99);
+    sql.exec(
+      "INSERT OR IGNORE INTO _eda_event_keys (family, entity_key, seq) VALUES " +
+        Array(page.length / 3)
+          .fill("(?,?,?)")
+          .join(","),
+      ...page,
+    );
+  }
+};
+
+const migrateEventKeysAndChunks = (sql: DurableObjectSqlStorage) => {
+  sql.exec(`CREATE TABLE IF NOT EXISTS _eda_event_keys (
+    family TEXT NOT NULL, entity_key TEXT NOT NULL, seq INTEGER NOT NULL,
+    PRIMARY KEY(family, entity_key, seq)) WITHOUT ROWID`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS _eda_event_payload_chunks (
+    seq INTEGER NOT NULL, chunk_index INTEGER NOT NULL, chunk_text TEXT NOT NULL,
+    PRIMARY KEY(seq, chunk_index)) WITHOUT ROWID`);
+  let after = 0;
+  const placeholders = frameworkKeyEventTypes.map(() => "?").join(",");
+  for (;;) {
+    // Keep each JS page under 64 * 32 KiB plus one v4 fact. Unusually large
+    // facts are fetched and parsed one at a time, only for key-carrying types.
+    const rows = sql
+      .exec<{ seq: number; type: string; keys_json: string | null }>(
+        `SELECT seq, type, CASE WHEN length(CAST(fact_json AS BLOB)) <= 32768 THEN fact_json END AS keys_json
+       FROM _eda_event_log NOT INDEXED WHERE seq > ? AND namespace = ? AND type IN (${placeholders})
+       ORDER BY seq LIMIT 64`,
+        after,
+        effectDurableAgentNamespace,
+        ...frameworkKeyEventTypes,
+      )
+      .toArray();
+    const bindings: Array<string | number> = [];
+    const created = new Map<string, unknown>();
+    for (const row of rows) {
+      const payload = JSON.parse(
+        row.keys_json ??
+          sql
+            .exec<{ fact_json: string }>(
+              "SELECT fact_json FROM _eda_event_log WHERE seq = ?",
+              row.seq,
+            )
+            .one().fact_json,
+      );
+      for (const key of frameworkEventKeys(
+        effectDurableAgentNamespace,
+        row.type,
+        payload,
+        (id) => created.get(id) ?? readToolCreation(sql, id),
+      )) {
+        bindings.push(key.family, key.entityKey, row.seq);
+        if (key.family === toolCreationFamily)
+          created.set(key.entityKey, {
+            runId: payload.runId,
+            toolName: payload.toolName ?? payload.promptPart?.name,
+          });
+      }
+      after = row.seq;
+    }
+    writeKeys(sql, bindings);
+    if (rows.length < 64) break;
+  }
+  sql.exec(
+    "INSERT INTO _eda_schema_migrations (id) VALUES (?)",
+    durableObjectEventKeysAndChunksSchemaVersion,
+  );
+};
+
 /**
  * Bound one synchronous DO SQLite event-log read/decode to a small CPU and memory slice.
  *
@@ -153,7 +315,7 @@ const durableObjectEventReadPageRows = 16;
  * `SessionState` and runners SQL-agnostic.
  */
 export class DurableObjectSessionStore {
-  /** Run the single squashed framework migration for the current pre-release schema. */
+  /** Apply every pending schema migration in one synchronous transaction. */
   static readonly migrate = (storage: DurableObjectSessionStorage) =>
     migrateDurableObjectSessionStore(storage);
 
@@ -162,10 +324,11 @@ export class DurableObjectSessionStore {
     sessionId,
     storage,
     transcript,
-  }: DurableObjectSessionStoreOptions): Effect.Effect<EDASessionStoreShape, EDASessionStoreError> =>
+    eventKeyExtractors,
+  }: DurableObjectSessionStoreOptions) =>
     Effect.gen(function* () {
       yield* DurableObjectSessionStore.migrate(storage);
-      return makeDurableObjectSessionStore(sessionId, storage, transcript);
+      return makeDurableObjectSessionStore(sessionId, storage, transcript, eventKeyExtractors);
     });
 
   /** Layer constructor used by the Durable Object host runtime graph. */
@@ -173,12 +336,7 @@ export class DurableObjectSessionStore {
     Layer.effect(EDASessionStore, DurableObjectSessionStore.make(options));
 }
 
-/**
- * Create all framework-owned tables in one idempotent startup step.
- *
- * The project is still pre-release, so this remains a squashed version-1 schema
- * rather than a chain of compatibility migrations.
- */
+/** Upgrade existing objects without rewriting their event rows. */
 const migrateDurableObjectSessionStore = (storage: DurableObjectSessionStorage) =>
   Effect.try({
     try: () =>
@@ -312,6 +470,8 @@ const migrateDurableObjectSessionStore = (storage: DurableObjectSessionStorage) 
             durableObjectDedupeKeySchemaVersion,
           );
         }
+        if (currentVersion < durableObjectEventKeysAndChunksSchemaVersion)
+          migrateEventKeysAndChunks(sql);
       }),
     catch: (error) => durableStoreError("migrating DurableObjectSessionStore", error),
   });
@@ -326,7 +486,8 @@ const makeDurableObjectSessionStore = (
   sessionId: SessionId,
   storage: DurableObjectSessionStorage,
   transcript: DurableObjectTranscriptOptions | undefined,
-): EDASessionStoreShape => {
+  extractors: ReadonlyArray<EDAEventKeyExtractor> = [],
+): EDASessionStoreShape & Required<Pick<EDASessionStoreShape, "schemaVersion">> => {
   const { sql } = storage;
   const ensureSession = (event: DurableEventEnvelope) => {
     if (event.sessionId !== sessionId) {
@@ -387,8 +548,27 @@ const makeDurableObjectSessionStore = (
       encoded.dedupeKey,
     );
     const row = readEventLogRowByEventId(sql, event.eventId);
+    encoded.chunks?.forEach((chunk, i) =>
+      sql.exec(
+        "INSERT INTO _eda_event_payload_chunks (seq, chunk_index, chunk_text) VALUES (?, ?, ?)",
+        row.seq,
+        i,
+        chunk,
+      ),
+    );
     applySynchronousProjections(sql, entry, SequenceNumber.make(row.seq), encoded.factJson);
     const committed = rowToCommittedDurableEvent(sql, row, sessionId);
+    const keys: EDAEventKey[] = [
+      ...frameworkEventKeys(event.namespace, event.type, event.payload, (id) =>
+        readToolCreation(sql, id),
+      ),
+    ];
+    for (const extract of extractors)
+      keys.push(...extract({ position: committed.position, event }));
+    writeKeys(
+      sql,
+      keys.flatMap((key) => [key.family, key.entityKey, row.seq]),
+    );
     inserted.push(committed);
     return committed;
   };
@@ -427,16 +607,83 @@ const makeDurableObjectSessionStore = (
       catch: (error) => durableStoreError("appending DurableObjectSessionStore batch", error),
     }).pipe(Effect.tap((committed) => annotateEdaSpan(committedBatchAttributes(committed))));
 
+  const queryEvents = (input: QueryEventsByKeyInput | QueryEventsByTypeInput) =>
+    Effect.try({
+      try: () => {
+        const keyed = "family" in input;
+        const seq = keyed ? "k.seq" : "e.seq";
+        const bindings: Array<string | number> = keyed
+          ? [input.family, input.entityKey]
+          : [input.namespace, input.type];
+        let query = keyed
+          ? "SELECT e.* FROM _eda_event_keys k JOIN _eda_event_log e ON e.seq = k.seq WHERE k.family = ? AND k.entity_key = ?"
+          : "SELECT e.* FROM _eda_event_log e WHERE e.namespace = ? AND e.type = ?";
+        if (input.afterSeq !== undefined) {
+          query += ` AND ${seq} > ?`;
+          bindings.push(input.afterSeq);
+        }
+        if (input.throughSeq !== undefined) {
+          query += ` AND ${seq} <= ?`;
+          bindings.push(input.throughSeq);
+        }
+        query += ` ORDER BY ${seq} ${input.order === "desc" ? "DESC" : "ASC"}`;
+        const limit = queryLimit(input.limit);
+        if (limit !== undefined) {
+          query += " LIMIT ?";
+          bindings.push(limit);
+        }
+        return sql
+          .exec<DurableObjectEventRow>(query, ...bindings)
+          .toArray()
+          .map((row) => rowToCommittedDurableEvent(sql, row, sessionId));
+      },
+      catch: (error) => durableStoreError("querying indexed events", error),
+    });
   return {
     sinkCheckpointDomain: storage,
+    schemaVersion: () =>
+      Effect.try({
+        try: () =>
+          sql
+            .exec<{ version: number }>(
+              "SELECT COALESCE(MAX(id), 0) AS version FROM _eda_schema_migrations",
+            )
+            .one().version,
+        catch: (error) => durableStoreError("reading schema version", error),
+      }),
+    queryEventsByType: queryEvents,
+    queryEventsByKey: queryEvents,
+    loadCommandRecord: (id) =>
+      queryEvents({ family: "command", entityKey: id }).pipe(
+        Effect.map((entries) => commandRecordFromEvents(id, entries)),
+      ),
     append,
     eventsAfter: (afterSeq) => makeCommittedEventStream(sql, sessionId, afterSeq),
     loadCommittedEventsBySeq: (seqs) =>
       Effect.try({
-        try: () =>
-          uniqueSequenceNumbers(seqs)
-            .sort((left, right) => left - right)
-            .map((seq) => readCommittedBySeq(sql, sessionId, seq)),
+        try: () => {
+          const requested = uniqueSequenceNumbers(seqs).sort((left, right) => left - right);
+          const found: CommittedDurableEvent[] = [];
+          for (
+            let offset = 0;
+            offset < requested.length;
+            offset += durableObjectEventReadPageRows
+          ) {
+            const page = requested.slice(offset, offset + durableObjectEventReadPageRows);
+            const rows = sql
+              .exec<DurableObjectEventRow>(
+                `${eventLogWithBodies} WHERE e.seq IN (${page.map(() => "?").join(",")}) ORDER BY e.seq`,
+                ...page,
+              )
+              .toArray();
+            for (const [index, seq] of page.entries()) {
+              const row = rows[index];
+              if (row?.seq !== seq) throw new Error(`no committed event at seq ${seq}`);
+              found.push(rowToCommittedDurableEvent(sql, row, sessionId));
+            }
+          }
+          return found;
+        },
         catch: (error) =>
           durableStoreError("loading DurableObjectSessionStore events by seq", error),
       }),
@@ -559,11 +806,10 @@ const readCommittedEventPage = (
         return { events: [], next: Option.none() };
       }
 
-      const events = sql
+      const rows = sql
         .exec<DurableObjectEventRow>(
           `
-            SELECT ${eventLogColumns}
-            FROM _eda_event_log
+            ${eventLogWithBodies}
             WHERE seq > ? AND seq <= ?
             ORDER BY seq ASC
             LIMIT ?
@@ -572,8 +818,16 @@ const readCommittedEventPage = (
           throughSeq,
           durableObjectEventReadPageRows,
         )
-        .toArray()
-        .map((row) => rowToCommittedDurableEvent(sql, row, sessionId));
+        .toArray();
+      const events: CommittedDurableEvent[] = [];
+      for (const row of rows) {
+        // A logical chunked fact may occupy most of a reader's memory budget.
+        // Pull it on its own page, then resume at its sequence.
+        const chunked = row.fact_json.startsWith(chunkPrefix);
+        if (chunked && events.length > 0) break;
+        events.push(rowToCommittedDurableEvent(sql, row, sessionId));
+        if (chunked) break;
+      }
       const lastSeq = events.at(-1)?.position.seq ?? cursor.afterSeq;
       return {
         events,
@@ -792,6 +1046,7 @@ interface EncodedEventLogRow {
   readonly createdAtMs: number;
   readonly traceJson: string;
   readonly factJson: string;
+  readonly chunks?: ReadonlyArray<string>;
   readonly dedupeKey: string | null;
 }
 
@@ -804,33 +1059,34 @@ const encodeEventLogRow = (event: DurableEventEnvelope): EncodedEventLogRow => {
     schemaVersion: encoded.schemaVersion,
     createdAtMs: encoded.createdAtMs,
     traceJson: stringifyJsonForColumn(encoded.trace, "_eda_event_log.trace_json"),
-    factJson: stringifyJsonForColumn(
-      eventLogFactPayload(encoded.namespace, encoded.type, encoded.payload),
-      "_eda_event_log.fact_json",
-    ),
+    ...encodeFact(eventLogFactPayload(encoded.namespace, encoded.type, encoded.payload)),
     dedupeKey: encoded.dedupeKey ?? null,
   };
 };
 
 const readLogicalPayload = (sql: DurableObjectSqlStorage, row: DurableObjectEventRow): unknown => {
   if (row.namespace !== effectDurableAgentNamespace) {
-    return JSON.parse(row.fact_json);
+    return JSON.parse(storedFact(sql, row));
   }
   if (row.type === commandAdmittedEventType) {
-    const commandId = readCommandIdFromFact(row);
+    if (row.body_json != null) return { command: JSON.parse(row.body_json) };
+    const commandId = readCommandIdFromFact(sql, row);
     const command = readCommandInputPayload(sql, commandId);
     return { command };
   }
   if (contextMessageEventTypes.has(row.type)) {
-    return JSON.parse(readMessagePayloadByContextSeq(sql, row.seq).payload_json);
+    return JSON.parse(row.body_json ?? readMessagePayloadByContextSeq(sql, row.seq).payload_json);
   }
   if (row.type === summaryCreatedEventType) {
     return {
-      ...(JSON.parse(row.fact_json) as Record<string, unknown>),
-      summary: readSummaryPayloadFromCreatedSeq(sql, row.seq),
+      ...(JSON.parse(storedFact(sql, row)) as Record<string, unknown>),
+      summary:
+        row.body_json == null
+          ? readSummaryPayloadFromCreatedSeq(sql, row.seq)
+          : JSON.parse(row.body_json),
     };
   }
-  return JSON.parse(row.fact_json);
+  return JSON.parse(storedFact(sql, row));
 };
 
 const eventLogFactPayload = (namespace: string, type: string, payload: unknown): unknown => {
@@ -887,14 +1143,17 @@ const pick = (
   return out;
 };
 
-const readCommandIdFromFact = (row: DurableObjectEventRow): string => {
+const readCommandIdFromFact = (
+  sql: DurableObjectSqlStorage,
+  row: DurableObjectEventRow,
+): string => {
   const {
     command: { commandId },
   } = Schema.decodeUnknownSync(
     Schema.Struct({
       command: Schema.Struct({ commandId: Schema.String }),
     }),
-  )(JSON.parse(row.fact_json));
+  )(JSON.parse(storedFact(sql, row)));
   if (typeof commandId !== "string") {
     throw new Error(`CommandAdmitted fact at seq ${row.seq} missing command.commandId`);
   }
@@ -1098,15 +1357,6 @@ const writeCommandInputProjection = (
     stringifyJsonForColumn(command, "_eda_command_inputs.payload_json"),
   );
 };
-
-const contextMessageEventTypes = new Set<string>([
-  systemMessageCommittedEventType,
-  userMessageCommittedEventType,
-  steeringMessageQueuedEventType,
-  assistantMessageCommittedEventType,
-  assistantMessageImportedEventType,
-  assistantPartialCommittedEventType,
-]);
 
 /** Persist model-visible message bodies with the seq that exposed them to context. */
 const writeMessageProjection = (

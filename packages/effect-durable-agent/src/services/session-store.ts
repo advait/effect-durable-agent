@@ -14,6 +14,20 @@ import {
   durableEventEnvelope,
 } from "../types/events/durable";
 
+import {
+  foldFrameworkBatch,
+  initialReducedState,
+  type CommandRecord,
+} from "../domain/reduced-state";
+import { frameworkEventKeys, toolCreationFamily, type EDAEventKeyExtractor } from "./event-keys";
+export {
+  frameworkEventKeys,
+  frameworkKeyEventTypes,
+  toolCreationFamily,
+  type EDAEventKey,
+  type EDAEventKeyExtractor,
+} from "./event-keys";
+
 import { type CommandIdempotencyKey } from "../types/commands";
 import { CompactionSummaryArtifact } from "../domain/context-projection";
 import {
@@ -152,6 +166,35 @@ export interface FindEventByDedupeKeyInput {
   readonly dedupeKey: EventDedupeKey;
 }
 
+export interface EDACommittedEventQueryOptions {
+  readonly afterSeq?: SequenceNumber;
+  readonly throughSeq?: SequenceNumber;
+  readonly limit?: number;
+  readonly order?: "asc" | "desc";
+}
+export interface QueryEventsByTypeInput extends EDACommittedEventQueryOptions {
+  readonly namespace: string;
+  readonly type: string;
+}
+export interface QueryEventsByKeyInput extends EDACommittedEventQueryOptions {
+  readonly family: string;
+  readonly entityKey: string;
+}
+
+export const queryLimit = (limit: number | undefined) =>
+  limit === undefined || limit >= Number.MAX_SAFE_INTEGER
+    ? undefined
+    : Math.max(0, Math.floor(limit) || 0);
+
+/** Replay just the events indexed to this command, including its original admission trace. */
+export const commandRecordFromEvents = (
+  id: CommandId,
+  entries: ReadonlyArray<CommittedDurableEvent>,
+) =>
+  foldFrameworkBatch(initialReducedState, entries, { skipCommandQueues: true }).state.commands.get(
+    id,
+  );
+
 export interface SinkCursorCommit {
   readonly sinkName: import("./sink-checkpoint-store").EDASinkName;
   readonly afterSeq: SequenceNumber;
@@ -160,6 +203,16 @@ export interface SinkCursorCommit {
 
 /** Semantic durable store contract for one EDA session. */
 export interface EDASessionStoreShape {
+  readonly queryEventsByType: (
+    input: QueryEventsByTypeInput,
+  ) => Effect.Effect<ReadonlyArray<CommittedDurableEvent>, EDASessionStoreError>;
+  readonly queryEventsByKey: (
+    input: QueryEventsByKeyInput,
+  ) => Effect.Effect<ReadonlyArray<CommittedDurableEvent>, EDASessionStoreError>;
+  readonly loadCommandRecord: (
+    commandId: CommandId,
+  ) => Effect.Effect<CommandRecord | undefined, EDASessionStoreError>;
+  readonly schemaVersion?: () => Effect.Effect<number, EDASessionStoreError>;
   /** Identity shared with the checkpoint adapter when append can commit its cursor atomically. */
   readonly sinkCheckpointDomain?: object;
   /**
@@ -244,6 +297,7 @@ export class EDASessionStore extends Context.Service<EDASessionStore, EDASession
 
 /** Construction options for the in-memory store. */
 export interface InMemoryStoreOptions {
+  readonly eventKeyExtractors?: ReadonlyArray<EDAEventKeyExtractor>;
   /** Transcript definitions to maintain; defaults to the definition with no host mappings. */
   readonly transcript?: TranscriptMaintenanceConfig;
 }
@@ -269,9 +323,10 @@ const inMemoryStoreLayer = (
           committed,
         ),
       });
-      return Context.make(EDASessionStore, makeInMemoryStore(sessionId, data)).pipe(
-        Context.add(EDATranscriptStore, makeInMemoryTranscriptStore(data)),
-      );
+      return Context.make(
+        EDASessionStore,
+        makeInMemoryStore(sessionId, data, committed, options?.eventKeyExtractors),
+      ).pipe(Context.add(EDATranscriptStore, makeInMemoryTranscriptStore(data)));
     }),
   );
 
@@ -338,7 +393,69 @@ const summariesFromCommittedEvents = (
 const makeInMemoryStore = (
   sessionId: SessionId,
   data: Ref.Ref<InMemoryStoreData>,
+  seed: ReadonlyArray<CommittedDurableEvent>,
+  extractors: ReadonlyArray<EDAEventKeyExtractor> = [],
 ): EDASessionStoreShape => {
+  type Index = Map<string, CommittedDurableEvent[]>;
+  const byType: Index = new Map();
+  const byKey: Index = new Map();
+  const indexEntries = (entries: ReadonlyArray<CommittedDurableEvent>) => {
+    // Extractors may throw. Publish index changes only after the entire batch validates.
+    const mutations: Array<readonly [Index, string, CommittedDurableEvent]> = [];
+    const creations = new Map<string, unknown>();
+    for (const entry of entries) {
+      const event = durableEventEnvelope(entry.event);
+      mutations.push([byType, JSON.stringify([event.namespace, event.type]), entry]);
+      const keys = frameworkEventKeys(
+        event.namespace,
+        event.type,
+        event.payload,
+        (id) =>
+          creations.get(id) ??
+          byKey.get(JSON.stringify([toolCreationFamily, id]))?.at(-1)?.event.payload,
+      );
+      for (const { family, entityKey } of [
+        ...keys,
+        ...extractors.flatMap((extract) => extract({ position: entry.position, event })),
+      ]) {
+        if (family === toolCreationFamily) creations.set(entityKey, event.payload);
+        mutations.push([byKey, JSON.stringify([family, entityKey]), entry]);
+      }
+    }
+    for (const [index, key, entry] of mutations) {
+      const bucket = index.get(key);
+      if (bucket === undefined) index.set(key, [entry]);
+      else if (bucket.at(-1) !== entry) bucket.push(entry);
+    }
+  };
+  indexEntries(seed);
+  const query = (
+    index: Index,
+    key: readonly [string, string],
+    input: EDACommittedEventQueryOptions,
+  ) =>
+    Effect.sync(() => {
+      const bucket = index.get(JSON.stringify(key)) ?? [];
+      const rows: CommittedDurableEvent[] = [];
+      const desc = input.order === "desc";
+      const limit = queryLimit(input.limit) ?? Infinity;
+      for (
+        let i = desc ? bucket.length - 1 : 0;
+        i >= 0 && i < bucket.length && rows.length < limit;
+        i += desc ? -1 : 1
+      ) {
+        const entry = bucket[i];
+        if (entry === undefined) break;
+        if (
+          entry.position.seq > (input.afterSeq ?? 0) &&
+          entry.position.seq <= (input.throughSeq ?? Infinity)
+        )
+          rows.push(entry);
+      }
+      return rows;
+    });
+  const queryEventsByKey = (input: QueryEventsByKeyInput) =>
+    query(byKey, [input.family, input.entityKey], input);
   const ensureSession = (event: DurableEventEnvelope): Effect.Effect<void, EDASessionStoreError> =>
     Effect.gen(function* () {
       if (event.sessionId === sessionId) {
@@ -406,6 +523,11 @@ const makeInMemoryStore = (
           }
         }
 
+        const transcript =
+          appended.length === 0
+            ? current.transcript
+            : maintainTranscripts(current.transcript, appended);
+        indexEntries(appended);
         return [
           committedEvents,
           {
@@ -414,17 +536,27 @@ const makeInMemoryStore = (
             reducerCheckpoints: current.reducerCheckpoints,
             // Projection staging commits with the events; a projection failure freezes only
             // the failed version and never fails the append.
-            transcript:
-              appended.length === 0
-                ? current.transcript
-                : maintainTranscripts(current.transcript, appended),
+            transcript,
           },
         ];
       });
     });
 
   return {
-    append,
+    append: (batch) =>
+      append(batch).pipe(
+        Effect.catchDefect((cause) =>
+          Effect.fail(
+            new EDASessionStoreError({ message: `Appending in-memory batch: ${String(cause)}` }),
+          ),
+        ),
+      ),
+    queryEventsByType: (input) => query(byType, [input.namespace, input.type], input),
+    queryEventsByKey,
+    loadCommandRecord: (id) =>
+      queryEventsByKey({ family: "command", entityKey: id }).pipe(
+        Effect.map((entries) => commandRecordFromEvents(id, entries)),
+      ),
     eventsAfter: (afterSeq) =>
       Stream.fromIterableEffect(
         Ref.get(data).pipe(
@@ -559,6 +691,9 @@ export const registerAppEvents = (
     Effect.forEach(entries, decodeEntryEffect);
   return {
     ...store,
+    queryEventsByType: (input) =>
+      store.queryEventsByType(input).pipe(Effect.flatMap(decodeEntries)),
+    queryEventsByKey: (input) => store.queryEventsByKey(input).pipe(Effect.flatMap(decodeEntries)),
     append: (batch, checkpoint) =>
       Effect.gen(function* () {
         // Idempotent append can return different retained bytes for the same event id.
@@ -613,15 +748,17 @@ export const registerAppEvents = (
   };
 };
 
+const selectedEnvelope = (entry: CommittedDurableEvent) =>
+  entry.event.namespace === "__foreign"
+    ? (entry.event.decoded ?? entry.event.envelope)
+    : entry.event;
+
 /** Narrow an already decoded fact from one schema, without decoding its payload again. */
 export const selectCommittedEvent = <E extends DurableEventEnvelope>(
   schema: Schema.Codec<E, unknown, never, never>,
   entry: CommittedDurableEvent,
 ): CommittedDurableEvent<E> | undefined => {
-  const event =
-    entry.event.namespace === "__foreign"
-      ? (entry.event.decoded ?? entry.event.envelope)
-      : entry.event;
+  const event = selectedEnvelope(entry);
   return Schema.is(schema)(event) ? { position: entry.position, event } : undefined;
 };
 
@@ -629,11 +766,65 @@ export const selectCommittedEvent = <E extends DurableEventEnvelope>(
 export const queryCommittedEvents = <E extends DurableEventEnvelope>(
   store: EDASessionStoreShape,
   schema: Schema.Codec<E, unknown, never, never>,
-  options: { readonly afterSeq?: SequenceNumber; readonly limit?: number } = {},
-): Effect.Effect<ReadonlyArray<CommittedDurableEvent<E>>, EDASessionStoreError> =>
-  store.eventsAfter(options.afterSeq ?? SequenceNumber.make(0)).pipe(
-    Stream.map((entry) => selectCommittedEvent(schema, entry)),
+  options: EDACommittedEventQueryOptions = {},
+): Effect.Effect<ReadonlyArray<CommittedDurableEvent<E>>, EDASessionStoreError> => {
+  const isMatch = Schema.is(schema);
+  const select = (entry: CommittedDurableEvent): CommittedDurableEvent<E> | undefined => {
+    const event = selectedEnvelope(entry);
+    return isMatch(event) ? { position: entry.position, event } : undefined;
+  };
+  const ast = schema.ast;
+  const literal = (name: string) => {
+    if (ast._tag !== "Objects") return undefined;
+    const field = ast.propertySignatures.find((p) => p.name === name)?.type;
+    return field?._tag === "Literal" && typeof field.literal === "string"
+      ? field.literal
+      : undefined;
+  };
+  const namespace = literal("namespace");
+  const type = literal("type");
+  const limit = queryLimit(options.limit);
+  if (limit === 0) return Effect.succeed([]);
+  if (namespace !== undefined && type !== undefined) {
+    return Effect.gen(function* () {
+      const matches: CommittedDurableEvent<E>[] = [];
+      let cursor = options;
+      while (true) {
+        const remaining = limit === undefined ? undefined : limit - matches.length;
+        const page = yield* store.queryEventsByType({
+          ...cursor,
+          namespace,
+          type,
+          ...(remaining === undefined ? {} : { limit: remaining }),
+        });
+        for (const entry of page) {
+          const hit = select(entry);
+          if (hit !== undefined) matches.push(hit);
+        }
+        const last = page.at(-1);
+        if (
+          last === undefined ||
+          remaining === undefined ||
+          matches.length === limit ||
+          page.length < remaining
+        )
+          return matches;
+        cursor =
+          options.order === "desc"
+            ? { ...options, throughSeq: SequenceNumber.make(last.position.seq - 1) }
+            : { ...options, afterSeq: last.position.seq };
+      }
+    });
+  }
+  const stream = store.eventsAfter(options.afterSeq ?? SequenceNumber.make(0)).pipe(
+    Stream.takeWhile((entry) => entry.position.seq <= (options.throughSeq ?? Infinity)),
+    Stream.map(select),
     Stream.filter((entry): entry is CommittedDurableEvent<E> => entry !== undefined),
-    Stream.take(options.limit ?? Number.MAX_SAFE_INTEGER),
-    Stream.runCollect,
   );
+  return options.order === "desc"
+    ? (limit === undefined ? stream : stream.pipe(Stream.takeRight(limit))).pipe(
+        Stream.runCollect,
+        Effect.map((rows) => Array.from(rows).reverse()),
+      )
+    : stream.pipe(Stream.take(limit ?? Number.MAX_SAFE_INTEGER), Stream.runCollect);
+};

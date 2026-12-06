@@ -1,10 +1,20 @@
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { initialReducedState, type ReducedState } from "../domain/reduced-state";
 import { deriveCommandQueues, type CommandQueueSource } from "../domain/command-queues";
-import { SequenceNumber, type RunId, type ToolCallId, type TurnId } from "../types/core";
+import {
+  SequenceNumber,
+  type CommandId,
+  type RunId,
+  type ToolCallId,
+  type TurnId,
+} from "../types/core";
 import { effectDurableAgentNamespace, interpretLegacyAttemptForReduction } from "../types/events";
 import type { CommittedDurableEvent } from "./session-store";
-import type { EDAReducerStateSnapshot } from "./reducer-registry";
+import {
+  getEDAReducerState,
+  type EDAReducer,
+  type EDAReducerStateSnapshot,
+} from "./reducer-registry";
 
 export interface RunBudget {
   readonly createdToolCallIds: ReadonlySet<ToolCallId>;
@@ -168,8 +178,17 @@ const reducedStateRead = Atom.make((get): ReducedState => ({
   commandQueues: get(queues),
 })).pipe(Atom.keepAlive);
 
+const slice = Atom.family(<A>(reducer: EDAReducer<A>) =>
+  Atom.make((get) => getEDAReducerState(get(reducerStatesRead), reducer)).pipe(Atom.setIdleTTL(0)),
+);
+const commandFamily = Atom.family((id: CommandId) =>
+  Atom.make((get) => get(activeLifecycleRead).commands.get(id)).pipe(Atom.setIdleTTL(0)),
+);
+
 /** Read-only `effect/reactivity` atom handles shared across sessions; values live per-registry. */
 export const sessionAtoms = {
+  slice,
+  commandFamily,
   modelContext: modelContextRead,
   activeLifecycle: activeLifecycleRead,
   runBudgets: runBudgetsRead,

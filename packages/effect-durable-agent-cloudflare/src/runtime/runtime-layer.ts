@@ -42,6 +42,9 @@ export type EDASessionDurableObjectStorage = DurableObjectSessionStorage &
 
 /** Host adapters and application policy needed to build one session runtime. */
 export interface EDADurableObjectRuntimeLayerOptions extends EDAMiddlewareOptions {
+  readonly eventKeyExtractors?:
+    | ReadonlyArray<import("effect-durable-agent/services/session-store").EDAEventKeyExtractor>
+    | undefined;
   readonly appEvents?: EDAAppEvents;
   readonly config: EDARuntimeConfig;
   /** Deciders this session runs; the `decide` RPC and `EDARuntime.decide` share the registry. */
@@ -80,6 +83,7 @@ export const makeEDADurableObjectRuntimeLayer = ({
   modelResolverLayer,
   promptProjectorLayer,
   reducers,
+  eventKeyExtractors,
   runSchedulerLayer,
   sessionEventObserverLayer,
   sessionId,
@@ -119,6 +123,7 @@ export const makeEDADurableObjectRuntimeLayer = ({
     sessionEventObserverLayer,
     sessionId,
     sessionStoreLayer: DurableObjectSessionStore.layer({
+      eventKeyExtractors,
       sessionId,
       storage,
       ...(transcript === undefined ? {} : { transcript }),

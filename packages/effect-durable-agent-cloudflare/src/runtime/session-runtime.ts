@@ -89,6 +89,9 @@ export interface EDAWatchdogStatus {
 
 /** Configuration owned by the lazy per-isolate Effect runtime. */
 export interface EDASessionRuntimeOptions extends EDAMiddlewareOptions {
+  readonly eventKeyExtractors?:
+    | ReadonlyArray<import("effect-durable-agent/services/session-store").EDAEventKeyExtractor>
+    | undefined;
   /** Rebuild a warm session after repeated alarms without durable progress. */
   readonly watchdog?: EDASessionWatchdogOptions;
   /**
@@ -352,6 +355,7 @@ export class EDASessionRuntime {
         modelResolverLayer: this.options.modelResolverLayer,
         promptProjectorLayer: this.options.promptProjectorLayer,
         reducers: this.options.reducers,
+        eventKeyExtractors: this.options.eventKeyExtractors,
         runSchedulerLayer: this.options.runSchedulerLayer,
         sessionEventObserverLayer: this.options.sessionEventObserverLayer,
         sessionId,

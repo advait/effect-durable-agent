@@ -163,7 +163,7 @@ export const getEDAReducerState = <State, Name extends string>(
   throw new Error(`Invalid in-memory reducer state for ${reducer.name}`);
 };
 
-function makeReducerRegistry(reducers: ReadonlyArray<EDAReducer>): EDAReducerRegistryShape {
+export function makeReducerRegistry(reducers: ReadonlyArray<EDAReducer>): EDAReducerRegistryShape {
   validateReducerNames(reducers);
   const initial = new Map(reducers.map((reducer) => [reducer.name, reducer.initial]));
   return {

@@ -39,6 +39,7 @@ import {
   SystemPromptText,
   ToolCallCompletedEvent,
   ToolCallCreatedEvent,
+  ToolCallStartedEvent,
   ToolName,
   UserMessageCommittedEvent,
   commandAdmittedEventType,
@@ -87,6 +88,7 @@ import {
   reducedStateCheckpointEventSeqs,
 } from "effect-durable-agent/domain/reduced-state";
 import {
+  durableObjectEventLogicalCapBytes,
   durableObjectSerializedJsonHardCapBytes,
   DurableObjectSessionStore,
   readDurableObjectCommittedEvent,
@@ -97,6 +99,10 @@ import type {
   DurableObjectSessionStorage,
   DurableObjectSqlCursor,
   DurableObjectSqlStorage,
+} from "./durable-object-storage";
+import {
+  exportDurableObjectSqliteSnapshot,
+  restoreDurableObjectSqliteSnapshot,
 } from "./durable-object-storage";
 import { SqliteDurableObjectStorage } from "./testing/sqlite-durable-object-storage";
 
@@ -956,6 +962,130 @@ describe("EDASessionStore", () => {
       DurableObjectSessionStore.make({ sessionId, storage: new SqliteDurableObjectStorage() }),
   });
 
+  it("backfills run and tool keys when a creation and its attempts span migration pages", async () => {
+    const storage = new SqliteDurableObjectStorage();
+    try {
+      const sessionId = SESSION_ID_TYPED;
+      const runId = RunId.make(sequentialUuidV7(1));
+      const callId = ToolCallId.make(TOOL_CALL_ID);
+      const completed = toolCallCompletedWithResult({});
+      const created = ToolCallCreatedEvent.make({
+        ...completed,
+        type: "ToolCallCreated",
+        eventId: EventId.make(sequentialUuidV7(2)),
+        payload: {
+          runId,
+          turnId: TurnId.make(sequentialUuidV7(3)),
+          inferenceId: InferenceId.make(sequentialUuidV7(4)),
+          toolCallId: callId,
+          promptPart: Prompt.toolCallPart({
+            id: ProviderPartId.make(PROVIDER_PART_ID),
+            name: "noop",
+            params: {},
+            providerExecuted: false,
+          }),
+        },
+      });
+      const started = ToolCallStartedEvent.make({
+        ...completed,
+        type: "ToolCallStarted",
+        eventId: EventId.make(sequentialUuidV7(5)),
+        payload: { toolCallId: callId },
+      });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const store = yield* DurableObjectSessionStore.make({ sessionId, storage });
+          const padding = Array.from({ length: 64 }, (_, i) =>
+            commandAdmitted({
+              commandId: sequentialUuidV7(i + 200),
+              eventId: sequentialUuidV7(i + 300),
+            }),
+          );
+          yield* appendMany(store, [created, ...padding, started, completed]);
+          storage.db.exec(
+            "DROP TABLE _eda_event_keys; DROP TABLE _eda_event_payload_chunks; DELETE FROM _eda_schema_migrations WHERE id=5",
+          );
+          yield* DurableObjectSessionStore.migrate(storage);
+          yield* DurableObjectSessionStore.migrate(storage);
+          for (const [family, entityKey] of [
+            ["run", runId],
+            ["tool", "noop"],
+          ] as const) {
+            const entries = yield* store.queryEventsByKey({ family, entityKey });
+            expect(entries.map((entry) => entry.position.seq)).toEqual([66, 67]);
+          }
+        }),
+      );
+    } finally {
+      storage.db.close();
+    }
+  });
+
+  it("round trips multibyte chunked events, indexed and idempotent reads, and WITHOUT ROWID snapshots", async () => {
+    const source = new SqliteDurableObjectStorage(),
+      target = new SqliteDurableObjectStorage();
+    const sessionId = SESSION_ID_TYPED;
+    const text = "🙂".repeat(450_000) + "\uFEFF";
+    const event = {
+      ...keyedFact({ eventId: EVENT_ID_A, dedupeKey: "blob-key", n: 1 }),
+      payload: { text },
+    };
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const store = yield* DurableObjectSessionStore.make({
+            sessionId,
+            storage: source,
+            eventKeyExtractors: [() => [{ family: "docs", entityKey: "blob" }]],
+          });
+          const [original] = yield* store.append({ entries: [{ event }] });
+          const [repeat] = yield* store.append({
+            entries: [
+              {
+                event: {
+                  ...event,
+                  eventId: EventId.make(EVENT_ID_B),
+                  payload: { text: "ignored" },
+                },
+              },
+            ],
+          });
+          expect(repeat).toEqual(original);
+          expect(
+            source.rows(
+              "SELECT length(CAST(chunk_text AS BLOB)) AS n FROM _eda_event_payload_chunks",
+            ),
+          ).toEqual([{ n: expect.any(Number) }, { n: expect.any(Number) }]);
+          expect(
+            source.rows(
+              "SELECT max(length(CAST(chunk_text AS BLOB))) <= 1000000 AS fits FROM _eda_event_payload_chunks",
+            ),
+          ).toEqual([{ fits: 1 }]);
+          restoreDurableObjectSqliteSnapshot(target, exportDurableObjectSqliteSnapshot(source));
+          const restored = yield* DurableObjectSessionStore.make({ sessionId, storage: target });
+          expect(yield* restored.queryEventsByKey({ family: "docs", entityKey: "blob" })).toEqual([
+            original,
+          ]);
+          expect(yield* restored.queryEventsByType(event)).toEqual([original]);
+          expect(yield* restored.loadCommittedEventsBySeq([SequenceNumber.make(1)])).toEqual([
+            original,
+          ]);
+          expect(
+            yield* restored.findEventByDedupeKey({
+              ...event,
+              dedupeKey: EventDedupeKey.make("blob-key"),
+            }),
+          ).toEqual(original);
+          expect(yield* collect(restored)).toEqual([original]);
+          if (!original) throw new Error("missing inserted event");
+          expect(durableEventEnvelope(original.event).payload).toEqual({ text });
+        }),
+      );
+    } finally {
+      source.db.close();
+      target.db.close();
+    }
+  });
   it("writes no sidecar or transcript rows for a collapsed entry", () => {
     const storage = new SqliteDurableObjectStorage();
     const tableRowCounts = () =>
@@ -1017,7 +1147,7 @@ describe("EDASessionStore", () => {
         storage.transactionSync(() => {
           storage.sql.exec("DROP INDEX _eda_event_log_dedupe_key_idx");
           storage.sql.exec("ALTER TABLE _eda_event_log DROP COLUMN dedupe_key");
-          storage.sql.exec("DELETE FROM _eda_schema_migrations WHERE id = 4");
+          storage.sql.exec("DELETE FROM _eda_schema_migrations WHERE id >= 4");
         });
         const schema3Rows = storage.rows("SELECT * FROM _eda_event_log ORDER BY seq");
 
@@ -1061,7 +1191,7 @@ describe("EDASessionStore", () => {
     expect(result.migratedRows).toEqual(
       result.schema3Rows.map((row) => ({ ...row, keyIsNull: true })),
     );
-    expect(result.version).toBe(4);
+    expect(result.version).toBe(5);
     expect(result.repeatSeq).toBe(5);
     expect(result.log.slice(3)).toEqual([
       [EVENT_ID_C, 1, undefined],
@@ -1099,8 +1229,8 @@ describe("EDASessionStore", () => {
     const head = Effect.runSync(program);
 
     expect(head).toBe(1);
-    expect(fakeSql.appliedMigrations).toEqual([1, 2, 3, 4]);
-    expect(fakeSql.migrationInsertCount).toBe(4);
+    expect(fakeSql.appliedMigrations).toEqual([1, 2, 3, 4, 5]);
+    expect(fakeSql.migrationInsertCount).toBe(5);
   });
 
   it("pages DurableObjectSessionStore event replay through bounded SQL reads", () => {
@@ -1715,7 +1845,7 @@ describe("EDASessionStore", () => {
   it("rejects oversized tool-result event facts before committing", () => {
     const fakeSql = makeFakeDurableObjectSql();
     const hugeToolResult = toolCallCompletedWithResult({
-      stdout: "x".repeat(durableObjectSerializedJsonHardCapBytes),
+      stdout: "x".repeat(durableObjectEventLogicalCapBytes),
     });
 
     const result = Effect.runSync(
@@ -1745,7 +1875,7 @@ describe("EDASessionStore", () => {
       eventId: EventId.make(EVENT_ID_A),
       sessionId: SessionId.make(SESSION_ID),
       createdAtMs: UnixEpochMillis.make(1_715_000_000_000),
-      payload: { text: "x".repeat(durableObjectSerializedJsonHardCapBytes) },
+      payload: { text: "x".repeat(durableObjectEventLogicalCapBytes) },
     });
 
     const result = Effect.runSync(
@@ -1892,7 +2022,7 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
   it("refuses an oversized app event without making the runtime fatal", async () => {
     // `{"amount":1,"note":""}` is 22 bytes of JSON around the note.
     const justOver = "x".repeat(maxAppEventBytes - 22 + 1);
-    const overStoreCap = "x".repeat(durableObjectSerializedJsonHardCapBytes);
+    const overStoreCap = "x".repeat(durableObjectEventLogicalCapBytes);
     const result = await Effect.runPromise(
       withSqliteSession(({ session, store }) =>
         Effect.gen(function* () {
@@ -1935,7 +2065,7 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
 // adversary-fr1-decider-fatal.test.ts): a schema-valid decider draft over the store's row cap.
 describe("deciders over DurableObjectSessionStore on SQLite", () => {
   it("refuses an oversized draft as invalid_output without making the runtime fatal", async () => {
-    const overStoreCap = "x".repeat(durableObjectSerializedJsonHardCapBytes);
+    const overStoreCap = "x".repeat(durableObjectEventLogicalCapBytes);
     const justOver = "x".repeat(maxAppEventBytes - 22 + 1);
     const bigNote = EDADecider.define({
       name: "test.counter.BigNote",
@@ -2087,6 +2217,16 @@ const makeFakeDurableObjectSql = () => {
       ) {
         return cursor<Row>([]);
       }
+
+      if (
+        normalized.startsWith("SELECT SEQ, TYPE, CASE WHEN") ||
+        normalized.startsWith("INSERT OR IGNORE INTO _EDA_EVENT_KEYS") ||
+        normalized.startsWith("SELECT E.SEQ, E.FACT_JSON FROM _EDA_EVENT_KEYS")
+      )
+        return cursor<Row>([]);
+
+      if (normalized.includes("FROM _EDA_EVENT_LOG E WHERE E.SEQ IN ("))
+        return cursor<Row>(rows.filter((row) => bindings.includes(row.seq)) as Array<Row>);
 
       if (normalized.includes("SELECT COALESCE(MAX(ID), 0) AS VERSION")) {
         return cursor<Row>([{ version: Math.max(0, ...Array.from(migrations)) } as Row]);

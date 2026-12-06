@@ -792,7 +792,10 @@ export const foldReducedState = (
 export const foldFrameworkBatch = (
   state: ReducedState,
   committed: ReadonlyArray<CommittedDurableEvent>,
-  options?: { readonly skipCommandQueues?: boolean },
+  options?: {
+    readonly skipCommandQueues?: boolean;
+    readonly onPrunedCommand?: (record: CommandRecord) => void;
+  },
 ): { readonly state: ReducedState; readonly queuesDirty: boolean } => {
   if (committed.length === 0) {
     return { state, queuesDirty: false };
@@ -1374,6 +1377,7 @@ export const foldFrameworkBatch = (
             },
             retainedFromContextSeq,
             summaryId,
+            options?.onPrunedCommand,
           )
         ) {
           queueMessagesDirty = true;
@@ -1455,8 +1459,6 @@ export const foldFrameworkBatch = (
         });
   const next: ReducedState = {
     lastSeq,
-    ...(runSchedulingRequest === undefined ? {} : { runSchedulingRequest }),
-    ...(modelSelection === undefined ? {} : { modelSelection }),
     commands: commands.value,
     runs: runs.value,
     recoveryContinuations: recoveryContinuations.value,
@@ -1469,6 +1471,8 @@ export const foldFrameworkBatch = (
     context,
     tokenConsumption,
     commandQueues,
+    ...(runSchedulingRequest === undefined ? {} : { runSchedulingRequest }),
+    ...(modelSelection === undefined ? {} : { modelSelection }),
   };
   return { state: next, queuesDirty };
 };
@@ -1512,6 +1516,7 @@ const pruneForContextRebase = (
   maps: MutableReplayMaps,
   retainedFromContextSeq: SequenceNumber,
   currentSummaryId: SummaryId,
+  onPrunedCommand?: (record: CommandRecord) => void,
 ): boolean => {
   let prunedQueueMessage = false;
   for (const [messageId, message] of maps.messages.value) {
@@ -1556,6 +1561,7 @@ const pruneForContextRebase = (
 
   for (const [commandId, command] of maps.commands.value) {
     if (command.terminal !== undefined && command.terminal.seq < retainedFromContextSeq) {
+      onPrunedCommand?.(command);
       maps.commands.delete(commandId);
     }
   }

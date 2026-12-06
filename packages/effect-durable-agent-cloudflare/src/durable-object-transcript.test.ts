@@ -624,7 +624,7 @@ describe("Durable Object transcript upgrades and edge failures", () => {
       storage.rows(`DROP TABLE ${table}`);
     }
     dropDedupeKeys(storage);
-    storage.rows("DELETE FROM _eda_schema_migrations WHERE id IN (2, 3, 4)");
+    storage.rows("DELETE FROM _eda_schema_migrations WHERE id >= 2");
     expect(storage.rows("SELECT id FROM _eda_schema_migrations")).toEqual([{ id: 1 }]);
 
     const upgraded = makeHarness({ current: gia }, undefined, storage);
@@ -633,6 +633,7 @@ describe("Durable Object transcript upgrades and edge failures", () => {
       { id: 2 },
       { id: 3 },
       { id: 4 },
+      { id: 5 },
     ]);
     expect(eventCount(storage)).toBe(log.events.length);
     expect(upgraded.service.hasPendingWork()).toBe(true);
@@ -650,7 +651,7 @@ describe("Durable Object transcript upgrades and edge failures", () => {
     storage.rows("ALTER TABLE _eda_transcript_meta DROP COLUMN slice_failures");
     storage.rows("ALTER TABLE _eda_alarm_wakeups DROP COLUMN failures");
     dropDedupeKeys(storage);
-    storage.rows("DELETE FROM _eda_schema_migrations WHERE id IN (3, 4)");
+    storage.rows("DELETE FROM _eda_schema_migrations WHERE id >= 3");
 
     const upgraded = makeHarness({ current: gia }, undefined, storage);
     expect(storage.rows("SELECT id FROM _eda_schema_migrations ORDER BY id")).toEqual([
@@ -658,6 +659,7 @@ describe("Durable Object transcript upgrades and edge failures", () => {
       { id: 2 },
       { id: 3 },
       { id: 4 },
+      { id: 5 },
     ]);
     upgraded.append(log.events.slice(20));
     expect(storedProjection(storage)).toEqual(referenceProjection(gia, log.events));

@@ -37,6 +37,7 @@ import {
   makeEDADurableObjectOpenAiModelLayer,
   makeEDADurableObjectOpenAiModelResolverLayer,
 } from "./providers/openai";
+import { DurableObjectSessionStore } from "./durable-object-store";
 import { DurableObjectKeepAlive } from "./durable-object-keepalive";
 import { DurableObjectAlarmScheduler } from "./durable-object-alarms";
 import { runEDASessionAlarm } from "./durable-object-alarm-handler";
@@ -134,7 +135,7 @@ const finishedStream = (text: string) =>
   );
 
 const makeHost = <ProjectionState extends object = never>(
-  storage: FakeDurableObjectStorage,
+  storage: EDASessionDurableObjectStorage,
   options: {
     readonly runSchedulerLayer?: Layer.Layer<RunScheduler>;
     readonly compaction?: boolean;
@@ -337,6 +338,87 @@ describe("makeEDADurableObjectOpenAiModelLayer", () => {
 });
 
 describe("EDASessionController", () => {
+  it("upgrades v4 and checkpoints pending work without starting recovery, models, or sinks", async () => {
+    const storage = new SqliteDurableObjectStorage({ nestedTransactions: false });
+    const sessionId = SessionId.make(SESSION_ID);
+    let modelStarts = 0,
+      sinkStarts = 0;
+    const controller = new EDASessionController({
+      storage,
+      config: { modelSelection: { provider: "test", modelId: "test" } },
+      reducers: [
+        EDAReducer.make({
+          name: "count",
+          initial: 0,
+          stateSchema: Schema.Number,
+          reduce: (n) => n + 1,
+        }),
+      ],
+      modelResolverLayer: Layer.effect(
+        ModelResolver,
+        Effect.sync(() => {
+          modelStarts++;
+          throw new Error("unexpected model");
+        }),
+      ),
+      sinks: [
+        {
+          name: "unused",
+          durable: {
+            process: () =>
+              Effect.sync(() => {
+                sinkStarts++;
+              }),
+          },
+        },
+      ],
+    });
+    try {
+      expect(await controller.migrateAndCheckpoint({ sessionId })).toMatchObject({
+        status: "empty",
+        schemaVersion: 5,
+        headSeq: 0,
+        checkpointsWritten: 0,
+      });
+      const store = await Effect.runPromise(DurableObjectSessionStore.make({ sessionId, storage }));
+      const admission = DurableEventEnvelope.make({
+        ...appFact("first"),
+        namespace: effectDurableAgentNamespace,
+        type: "CommandAdmitted",
+        payload: { command: makeCommand() },
+      });
+      await Effect.runPromise(store.append({ entries: [{ event: admission }] }));
+      storage.db.exec(
+        "DROP TABLE _eda_event_keys; DROP TABLE _eda_event_payload_chunks; DELETE FROM _eda_schema_migrations WHERE id=5",
+      );
+      expect(await controller.migrateAndCheckpoint({ sessionId })).toMatchObject({
+        status: "migrated",
+        schemaVersion: 5,
+        headSeq: 1,
+        checkpointsWritten: 2,
+      });
+      expect(storage.rows("SELECT entity_key FROM _eda_event_keys WHERE family='command'")).toEqual(
+        [{ entity_key: COMMAND_ID }],
+      );
+      expect(storage.rows("SELECT through_seq FROM _eda_reducer_checkpoints")).toEqual([
+        { through_seq: 1 },
+        { through_seq: 1 },
+      ]);
+      storage.faults = (query) => {
+        if (query.includes("fact_json") || query.includes("payload_json"))
+          throw new Error("unexpected replay");
+      };
+      expect(await controller.migrateAndCheckpoint({ sessionId })).toMatchObject({
+        status: "up_to_date",
+        headSeq: 1,
+        checkpointsWritten: 0,
+      });
+      expect([modelStarts, sinkStarts]).toEqual([0, 0]);
+    } finally {
+      storage.db.close();
+    }
+  });
+
   it("mints session lifecycle identities from a host-owned IdGenerator layer", async () => {
     const storage = new FakeDurableObjectStorage();
     await Effect.runPromise(EDASessionController.migrate(storage));
@@ -365,7 +447,17 @@ describe("EDASessionController", () => {
     "cold and warm alarms retry one durable request, then wait for a trusted grant with no alarm",
     () =>
       Effect.gen(function* () {
-        const storage = new FakeDurableObjectStorage();
+        const storage = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new (class extends SqliteDurableObjectStorage {
+                get eventRows() {
+                  return this.rows<{ type: string }>("SELECT type FROM _eda_event_log");
+                }
+              })(),
+          ),
+          (storage) => Effect.sync(() => storage.db.close()),
+        );
         yield* EDASessionController.migrate(storage);
         const deliveries: Array<string> = [];
         let accept = false;
@@ -540,8 +632,8 @@ describe("EDASessionController", () => {
     await Effect.runPromise(EDASessionController.migrate(storage));
     await Effect.runPromise(EDASessionController.migrate(storage));
 
-    expect(storage.appliedMigrations).toEqual([1, 2, 3, 4]);
-    expect(storage.migrationInsertCount).toBe(4);
+    expect(storage.appliedMigrations).toEqual([1, 2, 3, 4, 5]);
+    expect(storage.migrationInsertCount).toBe(5);
     expect(storage.createdReducerCheckpointTable).toBe(true);
   });
 
@@ -1358,7 +1450,7 @@ const collectWebSocketEventsUntil = async (
 };
 
 const waitForEventType = async (
-  storage: FakeDurableObjectStorage,
+  storage: { readonly eventRows: ReadonlyArray<{ readonly type: string }> },
   type: string,
   timeoutMs = 1_000,
 ): Promise<void> => {
@@ -1535,6 +1627,15 @@ class FakeDurableObjectStorage implements EDASessionDurableObjectStorage {
     ) {
       return cursor<Row>([]);
     }
+
+    if (
+      normalized.startsWith("SELECT SEQ, TYPE, CASE WHEN") ||
+      normalized.startsWith("INSERT OR IGNORE INTO _EDA_EVENT_KEYS") ||
+      normalized.startsWith("SELECT E.SEQ, E.FACT_JSON FROM _EDA_EVENT_KEYS")
+    )
+      return cursor<Row>([]);
+    if (normalized.includes("FROM _EDA_EVENT_LOG E WHERE E.SEQ IN ("))
+      return cursor<Row>(this.rows.filter((row) => bindings.includes(row.seq)) as Array<Row>);
 
     if (normalized.includes("SELECT COALESCE(MAX(ID), 0) AS VERSION")) {
       return cursor<Row>([{ version: Math.max(0, ...Array.from(this.migrations)) } as Row]);
@@ -2188,8 +2289,8 @@ describe("EDASessionController across eviction", () => {
   it("an object evicted during its cold first drain finishes the queued message from the alarm it left armed", async () => {
     const object = new EvictableSessionObject();
     // The first incarnation admits the message and is evicted as its drain starts the command.
-    const evictAtStart = (_query: string, bindings: ReadonlyArray<unknown>) => {
-      if (bindings.includes("CommandStarted")) {
+    const evictAtStart = (query: string, bindings: ReadonlyArray<unknown>) => {
+      if (query.includes("INSERT INTO _eda_event_log") && bindings.includes("CommandStarted")) {
         object.evict();
         throw new Error("evicted");
       }

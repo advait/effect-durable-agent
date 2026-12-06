@@ -105,10 +105,10 @@ export type PositionedEvent<E = EventEnvelope> = {
 /**
  * Largest serialized JSON payload, in UTF-8 bytes, that `submit` accepts for an app-owned event.
  *
- * It sits below every host's per-row cap, so an oversized event is refused before the append as a
+ * Chunk-capable stores accept this logical size. Larger events are refused before append as a
  * non-fatal admission conflict rather than as a store error that would stop the runtime.
  */
-export const maxAppEventBytes = 1_048_576;
+export const maxAppEventBytes = 16_000_000;
 
 /** Built-in framework event namespace. */
 export const effectDurableAgentNamespace = "effect-durable-agent";

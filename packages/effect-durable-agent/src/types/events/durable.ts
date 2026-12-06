@@ -31,7 +31,7 @@ import {
   schemaV1,
 } from "./envelope";
 import { RunSchedulingRequest } from "../../domain/run-scheduling";
-import { decodeRetainingExcess, durableEventSchema } from "./internal";
+import { decodeRetainingExcessPayload, durableEventSchema } from "./internal";
 import { EDARunTrace, makeEDARunTrace } from "../tracing";
 
 /** Establishes a session's execution policy before its first run; not a model-switch operation. */
@@ -1063,11 +1063,12 @@ export const EDADurableEventV1 = EDADurableEvent;
 export type EDADurableEventV1 = typeof EDADurableEventV1.Type;
 
 /** Framework facts from other EDA versions keep payload fields this version does not model. */
-const decodeEDADurableEventV1 = decodeRetainingExcess(EDADurableEventV1);
+const decodeEDADurableEventV1 = decodeRetainingExcessPayload(EDADurableEventV1);
+const decodeEnvelope = Schema.decodeUnknownSync(DurableEventEnvelope);
 
 /** Decode one framework-owned durable event through the namespace/type/version router. */
 export const decodeUnknownEDADurableEventSync = (input: unknown): EDADurableEvent => {
-  return decodeFrameworkEnvelope(Schema.decodeUnknownSync(DurableEventEnvelope)(input));
+  return decodeFrameworkEnvelope(decodeEnvelope(input));
 };
 
 const decodeFrameworkEnvelope = (envelope: DurableEventEnvelope): EDADurableEvent => {
@@ -1108,7 +1109,20 @@ export const durableEventEnvelope = (
 
 /** Decode a durable envelope once at the store boundary, preserving foreign namespaces opaquely. */
 export const decodeDurableEventSync = (input: unknown): DecodedDurableEvent => {
-  const envelope = Schema.decodeUnknownSync(DurableEventEnvelope)(input);
+  // Each member of the v1 union validates the envelope and its payload together.
+  // Select that decoder directly on replay so the trace and identifiers decode only once.
+  if (
+    typeof input === "object" &&
+    input !== null &&
+    "namespace" in input &&
+    input.namespace === effectDurableAgentNamespace &&
+    "schemaVersion" in input &&
+    input.schemaVersion === schemaV1 &&
+    "payload" in input
+  ) {
+    return decodeEDADurableEventV1(input);
+  }
+  const envelope = decodeEnvelope(input);
   if (envelope.namespace === effectDurableAgentNamespace) return decodeFrameworkEnvelope(envelope);
   return { ...envelope, namespace: "__foreign", type: "Foreign", _tag: "Foreign", envelope };
 };

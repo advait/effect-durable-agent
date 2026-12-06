@@ -30,6 +30,7 @@ import {
   makeRootEDATraceMetadata,
   type EDATraceMetadata,
 } from "effect-durable-agent/types/tracing";
+import { migrateAndCheckpointDurableObject } from "./migrate-and-checkpoint";
 import { EDASessionRuntime, type EDASessionRuntimeOptions } from "./runtime/session-runtime";
 import type { EDASessionDurableObjectStorage } from "./runtime/runtime-layer";
 import { EDAWebSocketConnectionManager } from "./websocket/connection-manager";
@@ -120,7 +121,7 @@ export class EDASessionController<ProjectionState extends object = never> {
   private readonly webSockets: EDAWebSocketConnectionManager<ProjectionState>;
   private readonly deciders: ReadonlyMap<string, EDADecider>;
 
-  constructor(options: EDASessionControllerOptions<ProjectionState>) {
+  constructor(private readonly options: EDASessionControllerOptions<ProjectionState>) {
     // The runtime builds the same registry; building it here fails the host at construction.
     this.deciders = makeEDADeciderRegistry(options.deciders ?? [], options.appEvents);
     this.webSockets = new EDAWebSocketConnectionManager({
@@ -152,6 +153,17 @@ export class EDASessionController<ProjectionState extends object = never> {
       ...options,
       sessionEventObserverLayer: this.webSockets.observerLayer,
     });
+  }
+
+  migrateAndCheckpoint(input: EDASessionScopedInput) {
+    return Effect.runPromise(
+      migrateAndCheckpointDurableObject({
+        ...input,
+        storage: this.options.storage,
+        reducers: this.options.reducers,
+        appEvents: this.options.appEvents,
+      }),
+    );
   }
 
   static readonly migrate = EDASessionRuntime.migrate;

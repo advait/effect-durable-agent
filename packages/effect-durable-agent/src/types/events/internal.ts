@@ -115,3 +115,27 @@ export const decodeRetainingExcess = <S extends Schema.Codec<unknown, unknown>>(
     return retainUnknown(input, Exit.isSuccess(encoded) ? encoded.value : undefined, decoded);
   };
 };
+
+/** Framework events validate their complete envelope. Only the payload retains excess fields. */
+export const decodeRetainingExcessPayload = <
+  A extends { readonly payload: unknown },
+  I extends { readonly payload: unknown },
+>(
+  schema: Schema.Codec<A, I>,
+) => {
+  const decode = Schema.decodeUnknownSync(schema);
+  const encode = Schema.encodeUnknownExit(schema);
+  return (input: { readonly payload: unknown }): A => {
+    const decoded = decode(input);
+    if (!droppedKeys(input.payload, decoded.payload)) return decoded;
+    const encoded = encode(decoded);
+    return {
+      ...decoded,
+      payload: retainUnknown(
+        input.payload,
+        Exit.isSuccess(encoded) ? encoded.value.payload : undefined,
+        decoded.payload,
+      ),
+    };
+  };
+};
