@@ -13,6 +13,7 @@ import {
   ContextVersion,
   EventId,
   InferenceId,
+  LeaseRequestId,
   MessageId,
   RunId,
   SequenceNumber,
@@ -286,6 +287,12 @@ const LifecycleTimingFields = {
 export const TranscriptUserState = Schema.TaggedUnion({
   /** Admitted and queued for a later run. */
   Pending: {},
+  /** Waiting for an external run capacity lease (distinct from same-session queued Pending). */
+  AwaitingLease: {
+    requestId: LeaseRequestId,
+    reason: Schema.optionalKey(Schema.String),
+    details: Schema.optionalKey(Schema.Json),
+  },
   /** Queued, but held because the user interrupted the run that would have read it. */
   Paused: { byCommandId: CommandId },
   /** Moved from the queue to steer the active run. */
@@ -677,7 +684,7 @@ export type ConsumedTranscriptUserRecord = TranscriptUserRecord & {
 export type PendingTranscriptUserRecord = TranscriptUserRecord & {
   readonly state: Extract<
     TranscriptUserState,
-    { readonly _tag: "Pending" | "Paused" | "Promoted" | "Steering" }
+    { readonly _tag: "Pending" | "AwaitingLease" | "Paused" | "Promoted" | "Steering" }
   >;
 };
 
@@ -701,6 +708,7 @@ export const isPendingTranscriptUserRecord = (
 ): record is PendingTranscriptUserRecord =>
   record.kind === "user" &&
   (record.state._tag === "Pending" ||
+    record.state._tag === "AwaitingLease" ||
     record.state._tag === "Paused" ||
     record.state._tag === "Promoted" ||
     record.state._tag === "Steering");
@@ -716,7 +724,7 @@ export const isPendingTranscriptUserRecord = (
  * (a new lifecycle or state tag, a new required field). Older readers then show such rows as
  * `unknown` records; without a bump, a strict older reader would reject the whole window.
  */
-export const transcriptRecordEnvelopeFormat = 1;
+export const transcriptRecordEnvelopeFormat = 2;
 
 /**
  * Backward-readable row and wire shape for one record.

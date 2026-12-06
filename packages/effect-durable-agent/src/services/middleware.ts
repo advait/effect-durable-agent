@@ -1,12 +1,23 @@
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 import type * as Stream from "effect/Stream";
 import type { AiError, LanguageModel, Prompt } from "effect/ai";
 import type { DispatchDecision } from "../domain/dispatch-policy";
 import type { ReducedState } from "../domain/reduced-state";
 import type { RunContinuationDecision } from "../domain/run-continuation-policy";
+import type { RunSchedulingWork } from "../domain/run-scheduling";
 import type { EDACommand } from "../types/commands";
-import type { CommandId, InferenceId, MessageId, RunId, SessionId, TurnId } from "../types/core";
+import {
+  LeaseRequestId,
+  LeaseToken,
+  type CommandId,
+  type InferenceId,
+  type MessageId,
+  type RunId,
+  type SessionId,
+  type TurnId,
+} from "../types/core";
 import type { DurableEventEnvelope, ModelSelectionPayload } from "../types/events";
 import type { InferenceRunnerStreamPart } from "./inference-runner";
 import type { EDAReducerStateSnapshot } from "./reducer-registry";
@@ -108,9 +119,95 @@ export const EDAInferenceMiddleware = {
   make: <const M extends EDAInferenceMiddleware>(middleware: M): M => middleware,
 } as const;
 
+export { LeaseRequestId, LeaseToken };
+
+/** Transient or coordinator-level failure raised by `EDALeaseMiddleware`. */
+export class EDALeaseError extends Data.TaggedError("EDALeaseError")<{
+  readonly message: string;
+  readonly cause?: unknown;
+}> {}
+
+/** Context supplied to `EDALeaseMiddleware.acquire` outside `controlGate` before `RunStarted`. */
+export interface EDALeaseAcquireContext extends EDAMiddlewareContext {
+  readonly commandId: CommandId;
+  readonly command: EDACommand;
+  readonly requestId: LeaseRequestId;
+  readonly work: RunSchedulingWork;
+  readonly modelSelection: ModelSelectionPayload;
+  readonly inputMessageIds: ReadonlyArray<MessageId>;
+}
+
+/** Coordinator outcome returned from `EDALeaseMiddleware.acquire`. */
+export type EDALeaseAcquireResult =
+  | {
+      readonly _tag: "Granted";
+      readonly requestId: LeaseRequestId;
+      readonly leaseToken: LeaseToken;
+      readonly expiresAtMs?: number;
+    }
+  | {
+      readonly _tag: "Wait";
+      readonly requestId: LeaseRequestId;
+      readonly position?: number;
+      readonly reason?: string;
+      readonly details?: unknown;
+    }
+  | {
+      readonly _tag: "Stale";
+      readonly requestId: LeaseRequestId;
+    };
+
+/** Coordinator push (`unblock`) grant payload delivered to `grantLease`. */
+export interface EDALeaseGrantInput {
+  readonly sessionId: SessionId;
+  readonly commandId: CommandId;
+  readonly requestId: LeaseRequestId;
+  readonly leaseToken: LeaseToken;
+  readonly expiresAtMs?: number;
+}
+
+/** Result returned by `grantLease` after atomic CAS revalidation inside `withAppendGate`. */
+export type EDALeaseGrantResult =
+  | { readonly _tag: "Accepted" }
+  | { readonly _tag: "Rejected"; readonly reason: "stale" | "cancelled" };
+
+/** Payload sent to `EDALeaseMiddleware.release` on CAS abort, stale unblock, or run termination. */
+export interface EDALeaseReleaseInput {
+  readonly sessionId: SessionId;
+  readonly leaseToken: LeaseToken;
+  readonly runId?: RunId;
+  readonly commandId?: CommandId;
+  readonly reason: string;
+}
+
+/** Payload sent to `EDALeaseMiddleware.cancelWaiter` when an awaiting or acquiring command cancels. */
+export interface EDALeaseCancelWaiterInput {
+  readonly sessionId: SessionId;
+  readonly requestId: LeaseRequestId;
+  readonly commandId?: CommandId;
+}
+
+/**
+ * Asynchronous run-capacity lease middleware executed outside `controlGate` before `RunStarted`,
+ * with atomic CAS revalidation inside `withAppendGate` and first-class `AwaitingLease` state.
+ */
+export interface EDALeaseMiddleware {
+  readonly name?: string;
+  readonly acquire: (
+    context: EDALeaseAcquireContext,
+  ) => Effect.Effect<EDALeaseAcquireResult, EDALeaseError>;
+  readonly release: (input: EDALeaseReleaseInput) => Effect.Effect<void, EDALeaseError>;
+  readonly cancelWaiter: (input: EDALeaseCancelWaiterInput) => Effect.Effect<void, EDALeaseError>;
+}
+
+export const EDALeaseMiddleware = {
+  make: <const M extends EDALeaseMiddleware>(middleware: M): M => middleware,
+} as const;
+
 export interface EDAMiddlewareOptions {
   readonly policyMiddleware?: ReadonlyArray<EDAPolicyMiddleware> | undefined;
   readonly inferenceMiddleware?: ReadonlyArray<EDAInferenceMiddleware> | undefined;
+  readonly leaseMiddleware?: EDALeaseMiddleware | undefined;
 }
 export const Middleware = Context.Reference<EDAMiddlewareOptions>(
   "effect-durable-agent/Middleware",

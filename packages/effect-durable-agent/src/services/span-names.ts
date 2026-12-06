@@ -35,6 +35,7 @@ export const SpanNames = defineSpanNames([
   "agent.events.page",
   "agent.events.stream",
   "agent.inference",
+  "agent.lease.grant",
   "agent.run",
   "agent.run.grant",
   "agent.run.request.outcome",

@@ -14,9 +14,10 @@ import { TranscriptVersion } from "./records";
  * interpretation output changes and this constant does not; re-record it together with the bump.
  *
  * History: 1 — the initial interpreter (0.1.0-alpha.22). 2 — submissions consumed by one turn are
- * ordered by submission, as the prompt orders them, not by the turn's input list.
+ * ordered by submission, as the prompt orders them, not by the turn's input list. 3 — first-class
+ * AwaitingLease user state from RunLeaseAwaited / RunLeaseCancelled.
  */
-export const transcriptSemanticRevision = 2;
+export const transcriptSemanticRevision = 3;
 
 /**
  * Deterministic JSON: object keys sorted by code unit, no whitespace. Only JSON values are

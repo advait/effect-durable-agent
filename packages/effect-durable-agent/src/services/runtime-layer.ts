@@ -77,6 +77,7 @@ export const makeEDARuntimeLayer = ({
   config,
   policyMiddleware,
   inferenceMiddleware,
+  leaseMiddleware,
   deciders,
   idGeneratorLayer,
   compactionExecutorLayer,
@@ -107,7 +108,7 @@ export const makeEDARuntimeLayer = ({
           }),
         ).pipe(Layer.provide(sessionStoreLayer));
   const Admission = Layer.mergeAll(
-    Layer.succeed(Middleware, { policyMiddleware, inferenceMiddleware }),
+    Layer.succeed(Middleware, { policyMiddleware, inferenceMiddleware, leaseMiddleware }),
     Layer.succeed(RegisteredAppEvents, appEvents),
     Layer.sync(EDADeciderRegistry, () => makeEDADeciderRegistry(deciders ?? [], appEvents)),
   );

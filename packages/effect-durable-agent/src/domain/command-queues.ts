@@ -5,6 +5,7 @@ import type {
   PendingCommand,
   RunRecord,
 } from "./reduced-state";
+import type { AwaitingLeaseRecord } from "./run-scheduling";
 import type { MessageId, RunId, SequenceNumber, TurnId } from "../types/core";
 import type { UserMessageContent } from "../types/commands";
 
@@ -42,6 +43,8 @@ export interface PendingSteeringMessage {
 export interface CommandQueues {
   /** Started command without terminal command evidence, plus active run when known. */
   readonly active?: ActiveCommandEvidence;
+  /** Command currently waiting for a run capacity lease (strictly disjoint from queuedCommands and pendingQueue). */
+  readonly awaitingLease?: CommandRecord;
   /** All admitted commands that have not yet crossed `CommandStarted`. */
   readonly pendingCommands: ReadonlyArray<PendingCommand>;
   /** FIFO user-message work that waits until no command/run is active. */
@@ -74,6 +77,7 @@ export interface CommandQueueSource {
   readonly commands: ReadonlyMap<PendingCommand["commandId"], CommandRecord>;
   readonly runs: ReadonlyMap<RunId, RunRecord>;
   readonly messages: ReadonlyMap<MessageId, MessageRecord>;
+  readonly awaitingLease?: AwaitingLeaseRecord;
 }
 
 /** Empty queue view for `initialReducedState` before any durable events exist. */
@@ -95,6 +99,22 @@ export const emptyCommandQueues: CommandQueues = {
  * Never mutate a queue directly; fold durable events and derive again.
  */
 export const deriveCommandQueues = (state: CommandQueueSource): CommandQueues => {
+  const awaitingLeaseCommandId = state.awaitingLease?.commandId;
+  const awaitingLeaseRecord =
+    awaitingLeaseCommandId === undefined ? undefined : state.commands.get(awaitingLeaseCommandId);
+  const awaitingLease =
+    awaitingLeaseRecord !== undefined && awaitingLeaseRecord.terminal === undefined
+      ? awaitingLeaseRecord
+      : undefined;
+  const awaitingLeaseMessageIds = new Set<MessageId>(
+    awaitingLease === undefined
+      ? []
+      : state.awaitingLease?.work._tag === "Recovery"
+        ? state.awaitingLease.work.inputMessageIds
+        : awaitingLease.command?._tag === "ResumePendingMessages"
+          ? awaitingLease.command.messageIds
+          : [],
+  );
   const pendingCommands: PendingCommand[] = [];
   let active: ActiveCommandEvidence | undefined;
   for (const record of state.commands.values()) {
@@ -105,7 +125,12 @@ export const deriveCommandQueues = (state: CommandQueueSource): CommandQueues =>
         admittedSeq: record.admittedSeq,
         ...(record.admissionTrace === undefined ? {} : { admissionTrace: record.admissionTrace }),
       });
-    } else if (!active && record.startedSeq !== undefined && record.terminal === undefined) {
+    } else if (
+      !active &&
+      record.startedSeq !== undefined &&
+      record.terminal === undefined &&
+      record.commandId !== awaitingLease?.commandId
+    ) {
       active = { commandId: record.commandId };
       for (const run of state.runs.values()) {
         if (run.terminal === undefined && run.commandIds.includes(record.commandId)) {
@@ -128,6 +153,10 @@ export const deriveCommandQueues = (state: CommandQueueSource): CommandQueues =>
       message.cancelledSeq !== undefined
     )
       continue;
+    const ownedByAwaitingLease =
+      awaitingLease !== undefined &&
+      (message.commandId === awaitingLease.commandId ||
+        awaitingLeaseMessageIds.has(message.messageId));
     const pending: PendingUserMessage = {
       messageId: message.messageId,
       commandId: message.commandId,
@@ -150,7 +179,7 @@ export const deriveCommandQueues = (state: CommandQueueSource): CommandQueues =>
       pendingMessageByCommandId.set(pending.commandId, pending);
     if (pending.disposition === "steer") pendingSteers.push(pending);
     else if (pending.pausedByCommandId !== undefined) pausedQueue.push(pending);
-    else pendingQueue.push(pending);
+    else if (!ownedByAwaitingLease) pendingQueue.push(pending);
     if (message._tag === "Steering") {
       const item = {
         messageId: message.messageId,
@@ -170,15 +199,19 @@ export const deriveCommandQueues = (state: CommandQueueSource): CommandQueues =>
   for (const group of steeringByRun.values()) group.sort((a, b) => a.queuedSeq - b.queuedSeq);
   return {
     active,
+    ...(awaitingLease === undefined ? {} : { awaitingLease }),
     pendingCommands,
     queuedCommands: pendingCommands.filter(
       (command) =>
+        command.commandId !== awaitingLease?.commandId &&
         command.command._tag === "SubmitMessage" &&
         (pendingMessageByCommandId.get(command.commandId)?.disposition ??
           command.command.disposition) === "queue",
     ),
-    activeControlCommands: pendingCommands.filter((command) =>
-      isActiveControlCommand(command, pendingMessageByCommandId),
+    activeControlCommands: pendingCommands.filter(
+      (command) =>
+        command.commandId !== awaitingLease?.commandId &&
+        isActiveControlCommand(command, pendingMessageByCommandId),
     ),
     steeringByRun,
     pendingQueue: pendingQueue.sort(byEffectiveSeq),

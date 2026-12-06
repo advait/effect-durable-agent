@@ -1,5 +1,5 @@
 import { TokenConsumptionState } from "./model-usage";
-import { RunSchedulingRequestRecord } from "./run-scheduling";
+import { AwaitingLeaseRecord, RunSchedulingRequestRecord } from "./run-scheduling";
 import * as Prompt from "effect/ai/Prompt";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -23,6 +23,8 @@ import {
   ContextVersion,
   SummaryId,
   InferenceId,
+  LeaseRequestId,
+  LeaseToken,
   MessageId,
   RunId,
   SequenceNumber,
@@ -216,6 +218,8 @@ export const RunRecordSchema = Schema.Struct({
   startedSeq: SequenceNumber,
   terminal: Schema.optionalKey(RunTerminalSchema),
   trace: EDARunTrace,
+  leaseToken: Schema.optionalKey(LeaseToken),
+  leaseRequestId: Schema.optionalKey(LeaseRequestId),
 });
 
 export const TurnRecordSchema = Schema.Struct({
@@ -468,6 +472,7 @@ export const PendingUserMessageSchema = Schema.Struct({
 /** Structured-clone schema for the existing CommandQueues query representation. */
 export const CommandQueuesSchema = Schema.Struct({
   active: Schema.optional(ActiveCommandEvidenceSchema),
+  awaitingLease: Schema.optionalKey(CommandRecordSchema),
   pendingCommands: Schema.Array(PendingCommandSchema),
   queuedCommands: Schema.Array(PendingCommandSchema),
   activeControlCommands: Schema.Array(PendingCommandSchema),
@@ -480,6 +485,8 @@ export const CommandQueuesSchema = Schema.Struct({
 /** Structured-clone schema for the existing ReducedState query representation. */
 export const ReducedStateSchema = Schema.Struct({
   runSchedulingRequest: Schema.optionalKey(RunSchedulingRequestRecord),
+  awaitingLease: Schema.optionalKey(AwaitingLeaseRecord),
+  lastLeaseRequestId: Schema.optionalKey(LeaseRequestId),
   modelSelection: Schema.optionalKey(ModelSelectionPayload),
   lastSeq: SequenceNumber,
   commands: Schema.ReadonlyMap(CommandId, CommandRecordSchema),

@@ -40,11 +40,13 @@ const requestTypes = new Set([
   "RunSchedulingGranted",
   "RunSchedulingInvalidated",
 ]);
+const leaseTypes = new Set(["RunLeaseAwaited", "RunLeaseCancelled"]);
 export const frameworkKeyEventTypes = [
   ...commandTypes,
   ...runTypes,
   ...toolTypes,
   ...requestTypes,
+  ...leaseTypes,
   "ToolCallCreated",
   "ToolCallRejected",
 ];
@@ -99,6 +101,8 @@ export const frameworkEventKeys = (
     if (type === "RunStarted" && Array.isArray(ids)) for (const id of ids) add("command", id);
   } else if (requestTypes.has(type)) {
     add("request", field(payload, "requestId"));
+  } else if (leaseTypes.has(type)) {
+    add("command", field(payload, "commandId"));
   } else if (type === "ToolCallCreated" || type === "ToolCallRejected") {
     if (type === "ToolCallCreated") add(toolCreationFamily, field(payload, "toolCallId"));
     add("run", field(payload, "runId"));

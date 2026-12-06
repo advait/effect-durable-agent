@@ -9,6 +9,8 @@ import {
   CompactionId,
   ContextVersion,
   InferenceId,
+  LeaseRequestId,
+  LeaseToken,
   MessageId,
   RunId,
   RunRequestId,
@@ -30,7 +32,7 @@ import {
   makeEventType,
   schemaV1,
 } from "./envelope";
-import { RunSchedulingRequest } from "../../domain/run-scheduling";
+import { RunSchedulingRequest, RunSchedulingWork } from "../../domain/run-scheduling";
 import { decodeRetainingExcessPayload, durableEventSchema } from "./internal";
 import { EDARunTrace, makeEDARunTrace } from "../tracing";
 
@@ -166,12 +168,44 @@ export const RunSchedulingGrantedEvent = durableEventSchema(
 );
 export type RunSchedulingGrantedEvent = typeof RunSchedulingGrantedEvent.Type;
 
-/** Framework facts for durable run authorization and its strict delivery acknowledgment. */
+/** First-class durable lease wait recorded when async lease acquisition returns Wait. */
+export const runLeaseAwaitedEventType = makeEventType("RunLeaseAwaited");
+export const RunLeaseAwaitedPayload = Schema.Struct({
+  commandId: CommandId,
+  requestId: LeaseRequestId,
+  work: RunSchedulingWork,
+  reason: Schema.optionalKey(Schema.String),
+  details: Schema.optionalKey(Schema.Unknown),
+});
+export type RunLeaseAwaitedPayload = typeof RunLeaseAwaitedPayload.Type;
+export const RunLeaseAwaitedEvent = durableEventSchema(
+  runLeaseAwaitedEventType,
+  RunLeaseAwaitedPayload,
+);
+export type RunLeaseAwaitedEvent = typeof RunLeaseAwaitedEvent.Type;
+
+/** Durable revocation of an awaited run capacity lease (stop, cancel, or startup recovery). */
+export const runLeaseCancelledEventType = makeEventType("RunLeaseCancelled");
+export const RunLeaseCancelledPayload = Schema.Struct({
+  commandId: CommandId,
+  requestId: LeaseRequestId,
+  reason: Schema.String,
+});
+export type RunLeaseCancelledPayload = typeof RunLeaseCancelledPayload.Type;
+export const RunLeaseCancelledEvent = durableEventSchema(
+  runLeaseCancelledEventType,
+  RunLeaseCancelledPayload,
+);
+export type RunLeaseCancelledEvent = typeof RunLeaseCancelledEvent.Type;
+
+/** Framework facts for durable run authorization, lease waits, and delivery acknowledgment. */
 export const RunSchedulingEvent = Schema.Union([
   RunSchedulingRequestedEvent,
   RunSchedulingDeliveredEvent,
   RunSchedulingInvalidatedEvent,
   RunSchedulingGrantedEvent,
+  RunLeaseAwaitedEvent,
+  RunLeaseCancelledEvent,
 ]);
 export type RunSchedulingEvent = typeof RunSchedulingEvent.Type;
 
@@ -345,10 +379,11 @@ const PendingMessagesPausedFields = {
   messageIds: Schema.NonEmptyArray(MessageId),
   reason: Schema.Literal("user-interrupted"),
 };
-/** A pause refers to the running lifecycle or to permission still waiting before a run. */
+/** A pause refers to the running lifecycle, a pending scheduling request, or an awaiting lease. */
 export const PendingMessagesPausedPayload = Schema.Union([
   Schema.Struct({ ...PendingMessagesPausedFields, runId: RunId }),
   Schema.Struct({ ...PendingMessagesPausedFields, runRequestId: RunRequestId }),
+  Schema.Struct({ ...PendingMessagesPausedFields, leaseRequestId: LeaseRequestId }),
 ]);
 export type PendingMessagesPausedPayload = typeof PendingMessagesPausedPayload.Type;
 export const PendingMessagesPausedEvent = durableEventSchema(
@@ -433,6 +468,8 @@ export const RunStartedPayload = Schema.Struct({
   commandIds: Schema.Array(CommandId),
   modelSelection: ModelSelectionPayload,
   trace: EDARunTrace.pipe(Schema.withConstructorDefault(Effect.sync(() => makeEDARunTrace()))),
+  leaseToken: Schema.optionalKey(LeaseToken),
+  leaseRequestId: Schema.optionalKey(LeaseRequestId),
 });
 export type RunStartedPayload = typeof RunStartedPayload.Type;
 export const RunStartedEvent = durableEventSchema(runStartedEventType, RunStartedPayload);

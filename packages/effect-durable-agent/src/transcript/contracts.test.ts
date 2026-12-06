@@ -34,6 +34,7 @@ import {
   UserRecordId,
   isPendingTranscriptUserRecord,
   isTopLevelTranscriptRecord,
+  transcriptRecordEnvelopeFormat,
   transcriptRecordId,
   type TranscriptRecordEnvelope,
 } from "./records";
@@ -181,7 +182,11 @@ describe("transcript records", () => {
   it("round-trips every record kind through its JSON envelope", () => {
     for (const record of records) {
       const envelope = toEnvelope(record);
-      expect(envelope).toMatchObject({ format: 1, kind: record.kind, id: record.id });
+      expect(envelope).toMatchObject({
+        format: transcriptRecordEnvelopeFormat,
+        kind: record.kind,
+        id: record.id,
+      });
       expect(Schema.decodeUnknownSync(TranscriptRecordFromEnvelope)(envelope)).toEqual(record);
       expect(Schema.decodeUnknownSync(TranscriptRecordViewFromEnvelope)(envelope)).toEqual(record);
     }
@@ -324,7 +329,7 @@ describe("transcript records", () => {
         position: { anchorSeq: 3, ordinal: 0 },
         body: { question: "?", options: ["a", "b"] },
       },
-      { ...toEnvelope(nth(records, 1)), format: 2 },
+      { ...toEnvelope(nth(records, 1)), format: transcriptRecordEnvelopeFormat + 1 },
     ]) {
       const decoded = Schema.decodeUnknownSync(codec)(envelope);
       expect(decoded.kind).toBe("unknown");
@@ -343,7 +348,7 @@ describe("transcript records", () => {
   });
 
   it("rejects a newer envelope format instead of guessing", () => {
-    const envelope = { ...toEnvelope(nth(records, 0)), format: 2 };
+    const envelope = { ...toEnvelope(nth(records, 0)), format: transcriptRecordEnvelopeFormat + 1 };
     expect(Exit.isFailure(Schema.decodeUnknownExit(TranscriptRecordFromEnvelope)(envelope))).toBe(
       true,
     );
