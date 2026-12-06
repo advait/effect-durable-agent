@@ -435,6 +435,17 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
       const checkpointRef = yield* SynchronizedRef.make(storedCheckpoint);
       const checkpoint = makeSinkCheckpoint(checkpointStore, sinkName, checkpointRef);
       const slices = sink.state === "none" ? [] : (sink.slices ?? sink.durable?.slices);
+      if (slices !== undefined) {
+        const registeredNames = new Set(reducerRegistry.reducers.map((r) => r.name));
+        const unknown = slices.filter((name) => !registeredNames.has(name));
+        if (unknown.length > 0) {
+          return yield* Effect.die(
+            new Error(
+              `Sink "${sink.name}" declared unregistered reducer slice(s): ${unknown.join(", ")}`,
+            ),
+          );
+        }
+      }
       const scoped =
         slices === undefined
           ? reducerRegistry
@@ -904,18 +915,39 @@ const sinkCheckpointCodecError = (operation: string, cause: unknown) =>
         : `${operation} sink checkpoint: ${String(cause)}`,
   });
 
+const sinkBatchByteBudget = 4 * 1024 * 1024;
+
+const estimateEventBytes = (entry: CommittedDurableEvent): number => {
+  const payload = entry.event.payload;
+  if (typeof payload === "string") return payload.length;
+  try {
+    return JSON.stringify(payload)?.length ?? 0;
+  } catch {
+    return 0;
+  }
+};
+
 const readCursorBatchThrough = (
   store: EDASessionStoreShape,
   afterSeq: SequenceNumber,
   throughSeq: SequenceNumber,
   batchSize = defaultBatchSize,
 ) =>
-  store.eventsAfter(afterSeq).pipe(
-    Stream.takeWhile((event) => event.position.seq <= throughSeq),
-    Stream.take(batchSize),
-    Stream.runCollect,
-    Effect.map((events) => Array.from(events)),
-  );
+  Effect.suspend(() => {
+    const batch: CommittedDurableEvent[] = [];
+    let bytes = 0;
+    return store.eventsAfter(afterSeq).pipe(
+      Stream.takeWhile((event) => {
+        if (event.position.seq > throughSeq || batch.length >= batchSize) return false;
+        if (batch.length > 0 && bytes >= sinkBatchByteBudget) return false;
+        batch.push(event);
+        bytes += estimateEventBytes(event);
+        return true;
+      }),
+      Stream.runDrain,
+      Effect.as(batch as ReadonlyArray<CommittedDurableEvent>),
+    );
+  });
 
 const filterInterested = (
   events: ReadonlyArray<CommittedDurableEvent>,

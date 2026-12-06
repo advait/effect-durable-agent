@@ -41,10 +41,12 @@ import {
   DurableAppendEntry,
   EDASessionStore,
   EDASessionStoreError,
+  commandLifecycleEventTypes,
   commandRecordFromEvents,
   frameworkEventKeys,
   frameworkKeyEventTypes,
   toolCreationFamily,
+  validateAppEventKeys,
   queryLimit,
   type EDAEventKeyExtractor,
   type EDAEventKey,
@@ -216,13 +218,32 @@ const storedFact = (
 
 const readToolCreation = (sql: DurableObjectSqlStorage, id: string) => {
   const row = sql
-    .exec<Pick<DurableObjectEventRow, "seq" | "fact_json">>(
-      "SELECT e.seq, e.fact_json FROM _eda_event_keys k JOIN _eda_event_log e ON k.seq=e.seq WHERE k.family=? AND k.entity_key=? ORDER BY k.seq DESC LIMIT 1",
+    .exec<{
+      seq: number;
+      fact_json: string;
+      run_id: string | null;
+      tool_name: string | null;
+    }>(
+      `SELECT e.seq,
+              CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN e.fact_json ELSE '' END AS fact_json,
+              CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN NULL ELSE json_extract(e.fact_json, '$.runId') END AS run_id,
+              CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN NULL ELSE COALESCE(json_extract(e.fact_json, '$.toolName'), json_extract(e.fact_json, '$.promptPart.name')) END AS tool_name
+         FROM _eda_event_keys k
+         JOIN _eda_event_log e ON k.seq = e.seq
+        WHERE k.family = ? AND k.entity_key = ?
+          AND e.namespace = ? AND e.type = 'ToolCallCreated'
+        ORDER BY k.seq DESC LIMIT 1`,
       toolCreationFamily,
       id,
+      effectDurableAgentNamespace,
     )
     .toArray()[0];
-  return row === undefined ? undefined : JSON.parse(storedFact(sql, row));
+  if (row === undefined) return undefined;
+  if (row.fact_json.startsWith(chunkPrefix)) return JSON.parse(storedFact(sql, row));
+  return {
+    ...(row.run_id === null ? {} : { runId: row.run_id }),
+    ...(row.tool_name === null ? {} : { toolName: row.tool_name }),
+  };
 };
 
 const writeKeys = (sql: DurableObjectSqlStorage, bindings: ReadonlyArray<string | number>) => {
@@ -563,8 +584,9 @@ const makeDurableObjectSessionStore = (
         readToolCreation(sql, id),
       ),
     ];
-    for (const extract of extractors)
-      keys.push(...extract({ position: committed.position, event }));
+    for (const extract of extractors) {
+      keys.push(...validateAppEventKeys(extract({ position: committed.position, event })));
+    }
     writeKeys(
       sql,
       keys.flatMap((key) => [key.family, key.entityKey, row.seq]),
@@ -654,9 +676,28 @@ const makeDurableObjectSessionStore = (
     queryEventsByType: queryEvents,
     queryEventsByKey: queryEvents,
     loadCommandRecord: (id) =>
-      queryEvents({ family: "command", entityKey: id }).pipe(
-        Effect.map((entries) => commandRecordFromEvents(id, entries)),
-      ),
+      Effect.try({
+        try: () => {
+          const placeholders = commandLifecycleEventTypes.map(() => "?").join(",");
+          const rows = sql
+            .exec<DurableObjectEventRow>(
+              `${eventLogWithBodies}
+               JOIN _eda_event_keys k ON k.seq = e.seq
+               WHERE k.family = 'command' AND k.entity_key = ?
+                 AND e.namespace = ? AND e.type IN (${placeholders})
+               ORDER BY k.seq ASC`,
+              id,
+              effectDurableAgentNamespace,
+              ...commandLifecycleEventTypes,
+            )
+            .toArray();
+          return commandRecordFromEvents(
+            id,
+            rows.map((row) => rowToCommittedDurableEvent(sql, row, sessionId)),
+          );
+        },
+        catch: (error) => durableStoreError("loading command record", error),
+      }),
     append,
     eventsAfter: (afterSeq) => makeCommittedEventStream(sql, sessionId, afterSeq),
     loadCommittedEventsBySeq: (seqs) =>
@@ -820,12 +861,20 @@ const readCommittedEventPage = (
         )
         .toArray();
       const events: CommittedDurableEvent[] = [];
+      let pageBytes = 0;
+      const durableObjectEventPageByteBudget = 4 * 1024 * 1024;
       for (const row of rows) {
-        // A logical chunked fact may occupy most of a reader's memory budget.
-        // Pull it on its own page, then resume at its sequence.
+        // A logical chunked fact or large inline row may occupy most of a reader's memory budget.
+        // Always yield at least one event so large facts never stall, then resume at its sequence.
         const chunked = row.fact_json.startsWith(chunkPrefix);
-        if (chunked && events.length > 0) break;
+        const rowBytes = row.fact_json.length + (row.body_json?.length ?? 0);
+        if (
+          events.length > 0 &&
+          (chunked || pageBytes + rowBytes > durableObjectEventPageByteBudget)
+        )
+          break;
         events.push(rowToCommittedDurableEvent(sql, row, sessionId));
+        pageBytes += rowBytes;
         if (chunked) break;
       }
       const lastSeq = events.at(-1)?.position.seq ?? cursor.afterSeq;

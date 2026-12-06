@@ -50,6 +50,7 @@ import {
   type TranscriptLogIncarnation,
   type TranscriptMaintenanceConfig,
 } from "effect-durable-agent/transcript";
+import type { EDAMigrationCheckpointResult } from "./migrate-and-checkpoint";
 import { runEDASessionAlarm } from "./durable-object-alarm-handler";
 import { DurableObjectAlarmScheduler } from "./durable-object-alarms";
 import { readDurableObjectCommittedEvent, readDurableObjectSummary } from "./durable-object-store";
@@ -432,6 +433,25 @@ export abstract class EDASessionDurableObject<
       trace: decodeTraceMetadata(input.trace),
     });
     return Schema.encodeSync(edaSessionRpc.snapshot.output)(snapshot);
+  }
+
+  /**
+   * Neutral zero-LLM operator helper: upgrades SQLite schema in place and writes fresh checkpoints
+   * at `headSeq` without starting the session runtime, recovery, sinks, or any model.
+   */
+  async migrateAndCheckpoint(raw: {
+    readonly sessionId: string;
+    readonly trace?: (typeof SessionScopedInput.Encoded)["trace"];
+  }): Promise<EDAMigrationCheckpointResult> {
+    const sessionId = this.parseSessionId(raw.sessionId);
+    const trace =
+      raw.trace === undefined
+        ? undefined
+        : decodeTraceMetadata(Schema.decodeUnknownSync(EDATraceMetadata)(raw.trace));
+    return await this.#controller.migrateAndCheckpoint({
+      sessionId,
+      ...(trace === undefined ? {} : { trace }),
+    });
   }
 
   async webSocketMessage(webSocket: WebSocket, message: string | ArrayBuffer): Promise<void> {

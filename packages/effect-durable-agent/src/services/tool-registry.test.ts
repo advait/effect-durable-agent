@@ -185,6 +185,45 @@ describe("EDAToolRegistry", () => {
 
     await expect(Effect.runPromise(program)).resolves.toBeUndefined();
   });
+
+  it("validates transformed and refined defineEDATool params at preflight while keeping wire values for execution", async () => {
+    const PositiveCount = Schema.Struct({
+      count: Schema.NumberFromString.check(Schema.isGreaterThan(0)),
+    });
+    const received: number[] = [];
+    const positiveTool = defineEDATool({
+      name: "positive",
+      description: "Requires a positive count string",
+      parameters: PositiveCount,
+      success: Schema.Struct({ doubled: Schema.Number }),
+      execute: (params) =>
+        Effect.sync(() => {
+          received.push(params.count);
+          return { doubled: params.count * 2 };
+        }),
+    });
+    const registry = makeEDAToolRegistryFromDefinitions([positiveTool]);
+    const paramsSchema = await Effect.runPromise(
+      registry.getParamsSchema(ToolName.make("positive")),
+    );
+    expect(paramsSchema).toBeDefined();
+
+    // Wire-valid `"0"` fails decoded refinement at preflight.
+    expect(() =>
+      Schema.decodeUnknownSync(paramsSchema as Schema.Decoder<unknown>)({ count: "0" }),
+    ).toThrow();
+
+    // Valid `"42"` passes preflight, preserves wire representation `"42"`, and executes as 42.
+    const validatedWire = Schema.decodeUnknownSync(paramsSchema as Schema.Decoder<unknown>)({
+      count: "42",
+    });
+    expect(validatedWire).toEqual({ count: "42" });
+    const result = await Effect.runPromise(
+      registry.execute(ToolName.make("positive"), validatedWire, toolContext),
+    );
+    expect(result).toEqual({ doubled: 84 });
+    expect(received).toEqual([42]);
+  });
 });
 
 type FakeToolResult = {

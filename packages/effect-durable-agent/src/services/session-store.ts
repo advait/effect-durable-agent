@@ -19,11 +19,19 @@ import {
   initialReducedState,
   type CommandRecord,
 } from "../domain/reduced-state";
-import { frameworkEventKeys, toolCreationFamily, type EDAEventKeyExtractor } from "./event-keys";
+import {
+  frameworkEventKeys,
+  toolCreationFamily,
+  validateAppEventKeys,
+  type EDAEventKeyExtractor,
+} from "./event-keys";
 export {
+  commandLifecycleEventTypes,
   frameworkEventKeys,
   frameworkKeyEventTypes,
+  isReservedFrameworkKeyFamily,
   toolCreationFamily,
+  validateAppEventKeys,
   type EDAEventKey,
   type EDAEventKeyExtractor,
 } from "./event-keys";
@@ -414,10 +422,10 @@ const makeInMemoryStore = (
           creations.get(id) ??
           byKey.get(JSON.stringify([toolCreationFamily, id]))?.at(-1)?.event.payload,
       );
-      for (const { family, entityKey } of [
-        ...keys,
-        ...extractors.flatMap((extract) => extract({ position: entry.position, event })),
-      ]) {
+      const appKeys = validateAppEventKeys(
+        extractors.flatMap((extract) => extract({ position: entry.position, event })),
+      );
+      for (const { family, entityKey } of [...keys, ...appKeys]) {
         if (family === toolCreationFamily) creations.set(entityKey, event.payload);
         mutations.push([byKey, JSON.stringify([family, entityKey]), entry]);
       }
