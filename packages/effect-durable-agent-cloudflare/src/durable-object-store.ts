@@ -182,7 +182,10 @@ const chunkPrefix = '\n{"$edaChunkedPayload":1,"chunks":';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
-const encodeFact = (value: unknown) => {
+const encodeFact = (
+  value: unknown,
+  meta?: { readonly runId?: string; readonly toolName?: string },
+) => {
   const json = JSON.stringify(value);
   if (json === undefined) throw new Error("_eda_event_log.fact_json is not JSON serializable");
   if (json.length <= durableObjectEventChunkThresholdBytes / 3) return { factJson: json };
@@ -199,7 +202,10 @@ const encodeFact = (value: unknown) => {
     chunks.push(decoder.decode(bytes.subarray(start, end)));
     start = end;
   }
-  return { factJson: chunkPrefix + chunks.length + "}", chunks };
+  const header: Record<string, unknown> = { $edaChunkedPayload: 1, chunks: chunks.length };
+  if (meta?.runId !== undefined) header["runId"] = meta.runId;
+  if (meta?.toolName !== undefined) header["toolName"] = meta.toolName;
+  return { factJson: `\n${JSON.stringify(header)}`, chunks };
 };
 
 const storedFact = (
@@ -207,7 +213,14 @@ const storedFact = (
   row: Pick<DurableObjectEventRow, "seq" | "fact_json">,
 ): string => {
   if (!row.fact_json.startsWith(chunkPrefix)) return row.fact_json;
-  const count = Number(row.fact_json.slice(chunkPrefix.length, -1));
+  const header: unknown = JSON.parse(row.fact_json);
+  const count =
+    typeof header === "object" &&
+    header !== null &&
+    "chunks" in header &&
+    typeof header.chunks === "number"
+      ? header.chunks
+      : 0;
   const chunks = sql
     .exec<{ chunk_index: number; chunk_text: string }>(
       "SELECT chunk_index, chunk_text FROM _eda_event_payload_chunks WHERE seq = ? ORDER BY chunk_index",
@@ -222,15 +235,11 @@ const storedFact = (
 const readToolCreation = (sql: DurableObjectSqlStorage, id: string) => {
   const row = sql
     .exec<{
-      seq: number;
-      chunked: number;
       run_id: string | null;
       tool_name: string | null;
     }>(
-      `SELECT e.seq,
-              CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN 1 ELSE 0 END AS chunked,
-              CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN NULL ELSE json_extract(e.fact_json, '$.runId') END AS run_id,
-              CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN NULL ELSE COALESCE(json_extract(e.fact_json, '$.toolName'), json_extract(e.fact_json, '$.promptPart.name')) END AS tool_name
+      `SELECT json_extract(e.fact_json, '$.runId') AS run_id,
+              COALESCE(json_extract(e.fact_json, '$.toolName'), json_extract(e.fact_json, '$.promptPart.name')) AS tool_name
          FROM _eda_event_keys k
          JOIN _eda_event_log e ON k.seq = e.seq
         WHERE k.family = ? AND k.entity_key = ?
@@ -242,20 +251,6 @@ const readToolCreation = (sql: DurableObjectSqlStorage, id: string) => {
     )
     .toArray()[0];
   if (row === undefined) return undefined;
-  if (row.chunked === 1) {
-    const keys = sql
-      .exec<{ family: string; entity_key: string }>(
-        "SELECT family, entity_key FROM _eda_event_keys WHERE family IN ('run', 'tool') AND seq = ?",
-        row.seq,
-      )
-      .toArray();
-    const runId = keys.find((key) => key.family === "run")?.entity_key;
-    const toolName = keys.find((key) => key.family === "tool")?.entity_key;
-    return {
-      ...(runId === undefined ? {} : { runId }),
-      ...(toolName === undefined ? {} : { toolName }),
-    };
-  }
   return {
     ...(row.run_id === null ? {} : { runId: row.run_id }),
     ...(row.tool_name === null ? {} : { toolName: row.tool_name }),
@@ -899,9 +894,17 @@ const readCommittedEventPage = (
       const sqlCursor = sql.exec<DurableObjectEventRow>(
         `
           ${eventLogWithBodies}
-          WHERE e.seq > ? AND e.seq <= ?
+          WHERE e.seq > ?1 AND e.seq <= ?2
           ORDER BY e.seq ASC
-          LIMIT ?
+          LIMIT CASE
+            WHEN substr(
+              (SELECT fact_json FROM _eda_event_log WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC LIMIT 1),
+              1,
+              1
+            ) = char(10)
+              THEN 1
+            ELSE ?3
+          END
         `,
         cursor.afterSeq,
         throughSeq,
@@ -915,9 +918,16 @@ const readCommittedEventPage = (
         // Always yield at least one event so large facts never stall, then resume at its sequence.
         const chunked = row.fact_json.startsWith(chunkPrefix);
         if (chunked) {
-          if (events.length === 0) pendingChunkedRow = row;
+          if (events.length === 0) {
+            pendingChunkedRow = row;
+            // LIMIT CASE bounds a leading chunked row to 1 row in SQLite, so letting the loop
+            // step to `{ done: true }` exhausts and closes Workerd's SqlStorageCursor (which has
+            // no `.return()`) before chunk decoding queries `_eda_event_payload_chunks`.
+            continue;
+          }
           break;
         }
+        if (pendingChunkedRow !== undefined) break;
         const rowBytes =
           utf8ByteLength(row.fact_json) +
           (row.body_json === null || row.body_json === undefined
@@ -1154,6 +1164,32 @@ interface EncodedEventLogRow {
   readonly dedupeKey: string | null;
 }
 
+const toolCreationSentinelMeta = (
+  namespace: string,
+  type: string,
+  payload: unknown,
+): { readonly runId?: string; readonly toolName?: string } | undefined => {
+  if (
+    namespace !== effectDurableAgentNamespace ||
+    type !== "ToolCallCreated" ||
+    typeof payload !== "object" ||
+    payload === null
+  ) {
+    return undefined;
+  }
+  const runId = Reflect.get(payload, "runId");
+  const promptPart = Reflect.get(payload, "promptPart");
+  const toolName =
+    Reflect.get(payload, "toolName") ??
+    (typeof promptPart === "object" && promptPart !== null
+      ? Reflect.get(promptPart, "name")
+      : undefined);
+  return {
+    ...(typeof runId === "string" ? { runId } : {}),
+    ...(typeof toolName === "string" ? { toolName } : {}),
+  };
+};
+
 const encodeEventLogRow = (event: DurableEventEnvelope): EncodedEventLogRow => {
   const encoded = Schema.encodeSync(DurableEventEnvelope)(event);
   return {
@@ -1163,7 +1199,10 @@ const encodeEventLogRow = (event: DurableEventEnvelope): EncodedEventLogRow => {
     schemaVersion: encoded.schemaVersion,
     createdAtMs: encoded.createdAtMs,
     traceJson: stringifyJsonForColumn(encoded.trace, "_eda_event_log.trace_json"),
-    ...encodeFact(eventLogFactPayload(encoded.namespace, encoded.type, encoded.payload)),
+    ...encodeFact(
+      eventLogFactPayload(encoded.namespace, encoded.type, encoded.payload),
+      toolCreationSentinelMeta(encoded.namespace, encoded.type, encoded.payload),
+    ),
     dedupeKey: encoded.dedupeKey ?? null,
   };
 };
