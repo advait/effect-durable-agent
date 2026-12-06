@@ -91,6 +91,12 @@ export const makeStartedBoundaryGuard =
 /** Callable guard type produced by `makeStartedBoundaryGuard`. */
 export type StartedBoundaryGuard = ReturnType<typeof makeStartedBoundaryGuard>;
 
+const nonEmptyString = (value: unknown): string | undefined =>
+  typeof value === "string" && value !== "" ? value : undefined;
+
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** Flatten an unknown thrown/streamed error into the durable failure payload. */
 export const failurePayloadFromUnknown = (error: unknown): FailurePayload => {
   if (error instanceof Error) {
@@ -103,6 +109,38 @@ export const failurePayloadFromUnknown = (error: unknown): FailurePayload => {
   }
   if (typeof error === "string") {
     return FailurePayload.make({ message: error });
+  }
+  if (isRecord(error)) {
+    const nested = isRecord(error.error) ? error.error : error;
+    const code = nonEmptyString(nested.code) ?? nonEmptyString(error.code);
+    const message =
+      nonEmptyString(nested.message) ??
+      nonEmptyString(error.message) ??
+      nonEmptyString(nested.reason) ??
+      nonEmptyString(error.reason) ??
+      nonEmptyString(nested.error) ??
+      nonEmptyString(nested.description) ??
+      nonEmptyString(error.description) ??
+      nonEmptyString(error._tag) ??
+      nonEmptyString(nested._tag) ??
+      nonEmptyString(nested.code) ??
+      nonEmptyString(error.code) ??
+      nonEmptyString(nested.type) ??
+      nonEmptyString(error.type);
+    return FailurePayload.make({
+      message: message ?? "Unknown error",
+      ...(code === undefined ? {} : { code }),
+      details: error,
+    });
+  }
+  if (typeof error === "number" || typeof error === "boolean") {
+    return FailurePayload.make({ message: String(error), details: error });
+  }
+  if (typeof error === "bigint" || typeof error === "symbol") {
+    const text = String(error);
+    if (text !== "") {
+      return FailurePayload.make({ message: text });
+    }
   }
   return FailurePayload.make({ message: "Unknown error", details: error });
 };

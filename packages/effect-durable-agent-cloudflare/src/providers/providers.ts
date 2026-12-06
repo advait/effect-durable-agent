@@ -70,6 +70,10 @@ export interface EDAMultiProviderModelResolverOptions {
   };
   readonly anthropic?: EDAAnthropicClientOptions;
   readonly google?: EDAGoogleClientOptions;
+  /** Optional migration hook to map retired or legacy model selections to a currently served selection. */
+  readonly normalizeSelection?:
+    | ((selection: ModelSelectionPayload) => ModelSelectionPayload)
+    | undefined;
   /** Host policy: validate the recorded selection and choose request settings. Throw to reject. */
   readonly resolve: (selection: ModelSelectionPayload | undefined) => EDAResolvedModel;
 }
@@ -188,25 +192,32 @@ export const makeEDAMultiProviderModelResolverLayer = (
     ModelResolver,
     Effect.gen(function* () {
       const makers = yield* Effect.all(clients);
+      const normalize = options.normalizeSelection;
+      const normalizeMaybe = (selection: ModelSelectionPayload | undefined) =>
+        selection === undefined || normalize === undefined ? selection : normalize(selection);
       return {
+        ...(normalize === undefined ? {} : { normalizeSelection: normalize }),
         resolve: Effect.fn("MultiProviderModelResolver.resolve")(function* (selection) {
-          const resolved = options.resolve(selection);
+          const normalized = normalizeMaybe(selection);
+          const resolved = options.resolve(normalized);
           // Prompts are prepared for the provider a selection names, so a selection must run there.
-          if (selection !== undefined && resolved.provider !== selection.provider) {
+          if (normalized !== undefined && resolved.provider !== normalized.provider) {
             return yield* Effect.die(
               new Error(
-                `A ${selection.provider} selection resolved to ${resolved.provider}; a selection must resolve to the provider it names.`,
+                `A ${normalized.provider} selection resolved to ${resolved.provider}; a selection must resolve to the provider it names.`,
               ),
             );
           }
           return yield* makeModel(makers, resolved.provider, resolved);
         }),
-        preparePrompt: (selection, prompt) =>
-          isProvider(selection?.provider)
-            ? PROVIDERS[selection.provider].preparePrompt(
-                withoutOtherProvidersState(selection.provider, prompt),
+        preparePrompt: (selection, prompt) => {
+          const normalized = normalizeMaybe(selection);
+          return isProvider(normalized?.provider)
+            ? PROVIDERS[normalized.provider].preparePrompt(
+                withoutOtherProvidersState(normalized.provider, prompt),
               )
-            : prompt,
+            : prompt;
+        },
       };
     }),
   );

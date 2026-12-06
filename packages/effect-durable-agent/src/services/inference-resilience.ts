@@ -110,6 +110,19 @@ const RATE_LIMIT_CODES = new Set(["rate_limit_exceeded", "rate_limit_error", "to
 
 const SERVER_ERROR_CODES = new Set(["server_error", "api_error", "internal_error", "internal"]);
 
+const TRANSIENT_SERVER_ERROR_PHRASES = [
+  "something went wrong",
+  "internal error",
+  "server error",
+  "temporarily unavailable",
+  "please try again",
+] as const;
+
+const isTransientServerErrorMessage = (message: string): boolean => {
+  const lower = message.toLowerCase();
+  return TRANSIENT_SERVER_ERROR_PHRASES.some((phrase) => lower.includes(phrase));
+};
+
 /** Classify an `AiError`, idle timeout, or provider SSE error object into a typed `ProviderFailure`. */
 export const classifyProviderFailure = (error: unknown): ProviderFailure => {
   if (error instanceof InferenceIdleTimeout) {
@@ -152,7 +165,10 @@ export const classifyProviderFailure = (error: unknown): ProviderFailure => {
     }
     if (
       (normalizedCode !== undefined && SERVER_ERROR_CODES.has(normalizedCode)) ||
-      (normalizedType !== undefined && SERVER_ERROR_CODES.has(normalizedType))
+      (normalizedType !== undefined && SERVER_ERROR_CODES.has(normalizedType)) ||
+      (normalizedCode === undefined &&
+        normalizedType === "error" &&
+        isTransientServerErrorMessage(message))
     ) {
       return { _tag: "ServerError", message, details: error, retryable: true };
     }

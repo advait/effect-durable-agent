@@ -3,7 +3,16 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { initialReducedState } from "./reduced-state";
 import { decideRunContinuation } from "./run-continuation-policy";
-import { CommandId, MessageId, RunId, SequenceNumber, TurnId } from "../types/core";
+import {
+  CommandId,
+  InferenceId,
+  MessageId,
+  RunId,
+  SequenceNumber,
+  ToolCallId,
+  TurnId,
+} from "../types/core";
+import { ProviderPartId, ToolName } from "../types/events";
 
 const RUN_ID = RunId.make("018f6bd5-2f2a-7b1e-9f1a-1f2e3d4c5b6a");
 const TURN_ID = TurnId.make("018f6bd5-2f2a-7b1e-af1a-1f2e3d4c5b6a");
@@ -70,5 +79,127 @@ describe("run-continuation-policy", () => {
         state: stateWithSteering(new Map()),
       }),
     ).toEqual({ _tag: "CompleteRun" });
+  });
+
+  it("allows up to 2 consecutive rejection-only turns, resets on valid tool turns, and enforces run-wide cap of 5", () => {
+    const turn = (n: number) =>
+      TurnId.make(`018f6bd5-2f2a-7b1e-af1a-${String(n).padStart(12, "0")}`);
+    const call = (n: number) =>
+      ToolCallId.make(`018f6bd5-2f2a-7b1e-8f1a-${String(n).padStart(12, "0")}`);
+    const inferenceId = InferenceId.make("018f6bd5-2f2a-7b1e-bf1a-1f2e3d4c5b6a");
+    const makeRejected = (n: number, turnId: TurnId) => ({
+      toolCallId: call(n),
+      decision: {
+        _tag: "Rejected" as const,
+        seq: SequenceNumber.make(n),
+        runId: RUN_ID,
+        turnId,
+        inferenceId,
+        providerPartId: ProviderPartId.make(`p-${n}`),
+        toolName: ToolName.make("bash"),
+        promptPart: Prompt.toolResultPart({
+          id: `p-${n}`,
+          name: "bash",
+          isFailure: true,
+          providerExecuted: false,
+          result: { message: "bad", reason: "unknown-tool", modelFeedback: "bad" },
+        }),
+      },
+    });
+    const makeCreated = (n: number, turnId: TurnId) => ({
+      toolCallId: call(n),
+      decision: {
+        _tag: "Created" as const,
+        seq: SequenceNumber.make(n),
+        runId: RUN_ID,
+        turnId,
+        inferenceId,
+        providerPartId: ProviderPartId.make(`p-${n}`),
+        toolName: ToolName.make("runBash"),
+        providerExecuted: false,
+        promptPart: Prompt.toolCallPart({
+          id: `p-${n}`,
+          name: "runBash",
+          params: { command: "pwd" },
+          providerExecuted: false,
+        }),
+      },
+      terminal: {
+        _tag: "Completed" as const,
+        seq: SequenceNumber.make(n + 1),
+        promptPart: Prompt.toolResultPart({
+          id: `p-${n}`,
+          name: "runBash",
+          isFailure: false,
+          providerExecuted: false,
+          result: "ok",
+        }),
+      },
+    });
+
+    // 2 consecutive rejection-only turns are allowed
+    const twoConsecutive = {
+      ...initialReducedState,
+      toolCalls: new Map([
+        [call(1), makeRejected(1, turn(1))],
+        [call(2), makeRejected(2, turn(2))],
+      ]),
+    };
+    expect(
+      decideRunContinuation({ runId: RUN_ID, turnId: turn(2), state: twoConsecutive }),
+    ).toEqual({ _tag: "ContinueWithToolFeedback" });
+
+    // 3rd consecutive rejection-only turn fails
+    const threeConsecutive = {
+      ...twoConsecutive,
+      toolCalls: new Map([...twoConsecutive.toolCalls, [call(3), makeRejected(3, turn(3))]]),
+    };
+    expect(
+      decideRunContinuation({ runId: RUN_ID, turnId: turn(3), state: threeConsecutive }),
+    ).toMatchObject({
+      _tag: "FailRun",
+      error: { code: "tool.rejection_correction_exhausted" },
+    });
+
+    // Valid tool call turn resets consecutive counter; 5 total rejection-only turns are allowed, 6th fails
+    const withResets = {
+      ...initialReducedState,
+      toolCalls: new Map([
+        [call(1), makeRejected(1, turn(1))],
+        [call(2), makeRejected(2, turn(2))],
+        [call(3), makeCreated(3, turn(3))],
+        [call(5), makeRejected(5, turn(4))],
+        [call(6), makeRejected(6, turn(5))],
+        [call(7), makeCreated(7, turn(6))],
+        [call(9), makeRejected(9, turn(7))],
+      ]),
+    };
+    expect(decideRunContinuation({ runId: RUN_ID, turnId: turn(7), state: withResets })).toEqual({
+      _tag: "ContinueWithToolFeedback",
+    });
+
+    const sixthTotal = {
+      ...withResets,
+      toolCalls: new Map([...withResets.toolCalls, [call(10), makeRejected(10, turn(8))]]),
+    };
+    expect(
+      decideRunContinuation({ runId: RUN_ID, turnId: turn(8), state: sixthTotal }),
+    ).toMatchObject({
+      _tag: "FailRun",
+      error: { code: "tool.rejection_correction_exhausted" },
+    });
+
+    // Mixed turn (valid + rejected in same turn) does not fail even when consecutive/total cap reached
+    const mixedTurn = {
+      ...withResets,
+      toolCalls: new Map([
+        ...withResets.toolCalls,
+        [call(10), makeCreated(10, turn(8))],
+        [call(12), makeRejected(12, turn(8))],
+      ]),
+    };
+    expect(decideRunContinuation({ runId: RUN_ID, turnId: turn(8), state: mixedTurn })).toEqual({
+      _tag: "ContinueWithToolFeedback",
+    });
   });
 });

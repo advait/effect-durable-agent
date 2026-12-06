@@ -308,6 +308,9 @@ describe("reduced-state", () => {
             createdToolCallIds: new Set([TOOL_CALL_ID]),
             toolCalls: 1,
             rejectedTurnIds: new Set([PRE_REBASE_REJECT_TURN, TURN_ID]),
+            createdToolTurnIds: new Set([TURN_ID]),
+            rejectionOnlyTurnIds: new Set([PRE_REBASE_REJECT_TURN]),
+            consecutiveRejectionOnlyTurns: 0,
           });
           yield* session.appendDurable(
             committed(15, "RunInterrupted", { runId: RUN_ID, reason: "stop" }).event,

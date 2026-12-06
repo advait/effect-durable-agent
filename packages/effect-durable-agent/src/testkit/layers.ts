@@ -349,6 +349,7 @@ export const makeEdaTestLayer = (options: EdaTestLayerOptions) => {
         SinkRegistry,
         KeepAlive,
         Compaction,
+        Models,
         PromptProjector,
         options.runSchedulerLayer ?? RunScheduler.Immediate,
         options.runSchedulingWakeupLayer ?? RunSchedulingWakeup.Unsupported,

@@ -870,4 +870,77 @@ describe("provider transport HTTP retries", () => {
       expect(message).not.toContain("Server error");
     }
   });
+
+  it("normalizes retired provider selections before provider dispatch while keeping mismatch guard", async () => {
+    const recorded = stubFetch(() => ({
+      id: "resp_norm",
+      object: "response",
+      created_at: 1,
+      status: "completed",
+      model: "gpt-6.1-sol",
+      output: [
+        {
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: "ok", annotations: [] }],
+        },
+      ],
+      usage: { input_tokens: 4, output_tokens: 1, total_tokens: 5 },
+    }));
+    const normalizedTarget = {
+      provider: "openai",
+      modelId: "gpt-6.1-sol",
+      settings: { effort: "medium" },
+    };
+    const layer = makeEDAMultiProviderModelResolverLayer({
+      openai: { apiKey: "sk-openai-test" },
+      normalizeSelection: (selection) =>
+        selection.provider === "legacy-gia-agent" ? normalizedTarget : selection,
+      resolve: (selection) => {
+        if (selection?.provider === "openai") {
+          return { provider: "openai", modelId: selection.modelId, config: {} };
+        }
+        if (selection?.provider === "anthropic") {
+          // Deliberately mismatched provider to verify the defect guard still fires.
+          return { provider: "openai", modelId: "gpt-6.1-sol", config: {} };
+        }
+        throw new Error(`Unsupported provider: ${selection?.provider}`);
+      },
+    });
+
+    const result = await Effect.gen(function* () {
+      const resolver = yield* ModelResolver;
+      const legacy = { provider: "legacy-gia-agent", modelId: "legacy-transcript" };
+      expect(resolver.normalizeSelection?.(legacy)).toEqual(normalizedTarget);
+      const model = yield* resolver.resolve(legacy);
+      const text = yield* model.generateText({ prompt: "hello" });
+      const prepared = resolver.preparePrompt?.(
+        legacy,
+        Prompt.fromMessages([
+          nativeCompactionSummaryMessage("readable", {
+            provider: "openai",
+            modelId: "gpt-6.1-sol",
+            items: [{ type: "compaction", encrypted_content: "enc" }],
+          }),
+        ]),
+      );
+      return { text: text.text, prepared };
+    }).pipe(Effect.provide(layer), Effect.runPromise);
+
+    expect(result.text).toBe("ok");
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]?.url).toContain("/responses");
+    const firstMsg = result.prepared?.content[0];
+    const firstPart = firstMsg?.role === "user" ? firstMsg.content[0] : undefined;
+    expect(firstPart?.type === "text" ? firstPart.text : "").toContain("eda-native-compaction:v1:");
+
+    // Non-normalized mismatch must still die.
+    const mismatchExit = await Effect.gen(function* () {
+      const resolver = yield* ModelResolver;
+      return yield* resolver.resolve({ provider: "anthropic", modelId: "claude-opus-5-5" });
+    }).pipe(Effect.provide(layer), Effect.exit, Effect.runPromise);
+    expect(Exit.isFailure(mismatchExit) && Cause.hasDies(mismatchExit.cause)).toBe(true);
+  });
 });

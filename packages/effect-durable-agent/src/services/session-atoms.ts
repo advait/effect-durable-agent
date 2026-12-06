@@ -20,6 +20,9 @@ export interface RunBudget {
   readonly createdToolCallIds: ReadonlySet<ToolCallId>;
   readonly toolCalls: number;
   readonly rejectedTurnIds: ReadonlySet<TurnId>;
+  readonly createdToolTurnIds: ReadonlySet<TurnId>;
+  readonly rejectionOnlyTurnIds: ReadonlySet<TurnId>;
+  readonly consecutiveRejectionOnlyTurns: number;
 }
 export type RunBudgets = ReadonlyMap<RunId, RunBudget>;
 /** @internal */
@@ -27,12 +30,23 @@ export const emptyRunBudgets: RunBudgets = new Map();
 const emptyCreatedToolCalls: ReadonlySet<ToolCallId> = new Set();
 const emptyRejectedTurns: ReadonlySet<TurnId> = new Set();
 
+const emptyRunBudget = (): RunBudget => ({
+  createdToolCallIds: emptyCreatedToolCalls,
+  toolCalls: 0,
+  rejectedTurnIds: emptyRejectedTurns,
+  createdToolTurnIds: emptyRejectedTurns,
+  rejectionOnlyTurnIds: emptyRejectedTurns,
+  consecutiveRejectionOnlyTurns: 0,
+});
+
 /**
  * Fold per-run tool-call and rejection-correction budgets.
  *
  * Immune to `ContextRebased` so mid-run compaction never refunds tool calls or rejection
- * corrections. Deduplicates created tool calls by `toolCallId` and clears entries only when a run
- * terminates (`RunCompleted`, `RunFailed`, `RunInterrupted`).
+ * corrections. Deduplicates created tool calls by `toolCallId`, tracks both consecutive and
+ * run-wide rejection-only turns (resetting consecutive count when a turn executes valid tool calls
+ * or completes without rejection-only tool calls), and clears entries only when a run terminates
+ * (`RunCompleted`, `RunFailed`, `RunInterrupted`).
  *
  * @internal
  */
@@ -48,20 +62,31 @@ export const foldRunBudgets = (
       case "ToolCallCreated": {
         const event = interpretLegacyAttemptForReduction(entry.event);
         if (event.type !== "ToolCallCreated") break;
-        const { runId, toolCallId, promptPart } = event.payload;
+        const { runId, turnId, toolCallId, promptPart } = event.payload;
         if (promptPart.providerExecuted) break;
         if (activeRunIds !== undefined && !activeRunIds.has(runId)) break;
-        const budget = (next ?? initial).get(runId) ?? {
-          createdToolCallIds: emptyCreatedToolCalls,
-          toolCalls: 0,
-          rejectedTurnIds: emptyRejectedTurns,
-        };
-        if (!budget.createdToolCallIds.has(toolCallId)) {
-          const createdToolCallIds = new Set(budget.createdToolCallIds).add(toolCallId);
+        const budget = (next ?? initial).get(runId) ?? emptyRunBudget();
+        const needsCall = !budget.createdToolCallIds.has(toolCallId);
+        const needsTurn = !budget.createdToolTurnIds.has(turnId);
+        const hadRejectionOnly = budget.rejectionOnlyTurnIds.has(turnId);
+        const needsResetConsecutive = budget.consecutiveRejectionOnlyTurns !== 0;
+        if (needsCall || needsTurn || hadRejectionOnly || needsResetConsecutive) {
+          const createdToolCallIds = needsCall
+            ? new Set(budget.createdToolCallIds).add(toolCallId)
+            : budget.createdToolCallIds;
+          const createdToolTurnIds = needsTurn
+            ? new Set(budget.createdToolTurnIds).add(turnId)
+            : budget.createdToolTurnIds;
+          const rejectionOnlyTurnIds = hadRejectionOnly
+            ? new Set([...budget.rejectionOnlyTurnIds].filter((id) => id !== turnId))
+            : budget.rejectionOnlyTurnIds;
           (next ??= new Map(initial)).set(runId, {
             ...budget,
             createdToolCallIds,
             toolCalls: createdToolCallIds.size,
+            createdToolTurnIds,
+            rejectionOnlyTurnIds,
+            consecutiveRejectionOnlyTurns: 0,
           });
         }
         break;
@@ -69,15 +94,38 @@ export const foldRunBudgets = (
       case "ToolCallRejected": {
         const { runId, turnId } = entry.event.payload;
         if (activeRunIds !== undefined && !activeRunIds.has(runId)) break;
-        const budget = (next ?? initial).get(runId) ?? {
-          createdToolCallIds: emptyCreatedToolCalls,
-          toolCalls: 0,
-          rejectedTurnIds: emptyRejectedTurns,
-        };
-        if (!budget.rejectedTurnIds.has(turnId)) {
+        const budget = (next ?? initial).get(runId) ?? emptyRunBudget();
+        const needsRejected = !budget.rejectedTurnIds.has(turnId);
+        const isRejectionOnly =
+          !budget.createdToolTurnIds.has(turnId) && !budget.rejectionOnlyTurnIds.has(turnId);
+        if (needsRejected || isRejectionOnly) {
           (next ??= new Map(initial)).set(runId, {
             ...budget,
-            rejectedTurnIds: new Set(budget.rejectedTurnIds).add(turnId),
+            rejectedTurnIds: needsRejected
+              ? new Set(budget.rejectedTurnIds).add(turnId)
+              : budget.rejectedTurnIds,
+            rejectionOnlyTurnIds: isRejectionOnly
+              ? new Set(budget.rejectionOnlyTurnIds).add(turnId)
+              : budget.rejectionOnlyTurnIds,
+            consecutiveRejectionOnlyTurns: isRejectionOnly
+              ? budget.consecutiveRejectionOnlyTurns + 1
+              : budget.consecutiveRejectionOnlyTurns,
+          });
+        }
+        break;
+      }
+      case "TurnCompleted": {
+        const { runId, turnId } = entry.event.payload;
+        if (activeRunIds !== undefined && !activeRunIds.has(runId)) break;
+        const budget = (next ?? initial).get(runId);
+        if (
+          budget !== undefined &&
+          budget.consecutiveRejectionOnlyTurns > 0 &&
+          !budget.rejectionOnlyTurnIds.has(turnId)
+        ) {
+          (next ??= new Map(initial)).set(runId, {
+            ...budget,
+            consecutiveRejectionOnlyTurns: 0,
           });
         }
         break;

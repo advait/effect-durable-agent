@@ -170,6 +170,7 @@ export const makeEDARuntimeLayer = ({
         SinkRegistry,
         KeepAlive,
         Compaction,
+        Models,
         PromptProjector,
         runSchedulerLayer ?? RunScheduler.Immediate,
         runSchedulingWakeupLayer ?? RunSchedulingWakeup.Unsupported,
