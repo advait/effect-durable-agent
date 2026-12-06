@@ -312,6 +312,115 @@ describe("paged sink startup replay", () => {
     );
   });
 
+  makeMethods(it).effect(
+    "validates durable.slices even when top-level slices is also provided",
+    () => {
+      const a = EDAReducer.make({ ...counter, name: "a" });
+      const badSink = EDASink.make({
+        name: "bad.nested.slice",
+        slices: ["a"],
+        durable: {
+          slices: ["does-not-exist"],
+          process: () => Effect.void,
+        },
+      });
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const registry = yield* EDASinkRegistry;
+          const exit = yield* registry
+            .startSinkRunners({
+              initialProjection: projectionAt(1),
+              scope: yield* Effect.scope,
+              appendDurableBatch: unexpected,
+              publishEphemeral: unexpected,
+            })
+            .pipe(Effect.exit);
+          assert.strictEqual(Exit.isFailure(exit), true);
+          assert.ok(
+            Exit.isFailure(exit) &&
+              Cause.pretty(exit.cause).includes("unregistered reducer slice(s): does-not-exist"),
+          );
+        }),
+      ).pipe(Effect.provide(harness([badSink], undefined, undefined, [a])));
+    },
+  );
+
+  makeMethods(it).effect(
+    "bounds sink backlog batches to 4 MiB UTF-8 while still admitting a single oversized event",
+    () => {
+      const makeSizedEvent = (n: number, text: string) =>
+        DurableEventEnvelope.make({
+          namespace: EventNamespace.make("test.sink"),
+          type: EventType.make("Sized"),
+          schemaVersion: schemaV1,
+          durability: "durable",
+          eventId: EventId.make(sequentialUuidV7(800 + n)),
+          sessionId,
+          createdAtMs: UnixEpochMillis.make(1715000000000 + n),
+          payload: { text },
+        });
+      // 5 * 900_000 ASCII bytes (4.5 MiB) + 5 * 300_000 CJK chars (900_000 UTF-8 bytes each) + 1 oversized (4.5 MiB).
+      const seeded = [
+        ...Array.from({ length: 5 }, (_, i) => makeSizedEvent(i + 1, "a".repeat(900_000))),
+        ...Array.from({ length: 5 }, (_, i) => makeSizedEvent(i + 6, "漢".repeat(300_000))),
+        makeSizedEvent(11, "z".repeat(4_500_000)),
+      ];
+      const batchCounts: number[] = [];
+      const batchUtf8Bytes: number[] = [];
+      const sink: EDASink = {
+        name: EDASinkName.make("bounded.utf8"),
+        state: "none",
+        durable: {
+          interests: "*",
+          batchSize: 16,
+          process: (batch) =>
+            Effect.sync(() => {
+              batchCounts.push(batch.events.length);
+              let bytes = 0;
+              for (const entry of batch.events) {
+                bytes += Buffer.byteLength(JSON.stringify(entry.event.payload), "utf8");
+              }
+              batchUtf8Bytes.push(bytes);
+            }),
+        },
+      };
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const cp = yield* SinkCheckpointStore;
+          const registry = yield* EDASinkRegistry;
+          yield* registry.startSinkRunners({
+            initialProjection: projectionAt(seeded.length),
+            scope: yield* Effect.scope,
+            appendDurableBatch: unexpected,
+            publishEphemeral: unexpected,
+          });
+          yield* waitFor(() =>
+            cp
+              .load(EDASinkName.make(sink.name))
+              .pipe(Effect.map((c) => c.afterSeq === seeded.length)),
+          );
+          assert.deepStrictEqual(batchCounts, [4, 4, 2, 1]);
+          for (let i = 0; i < batchCounts.length; i += 1) {
+            if ((batchCounts[i] ?? 0) > 1) {
+              assert.ok(
+                (batchUtf8Bytes[i] ?? 0) <= 4 * 1024 * 1024,
+                `multi-event batch ${i} exceeded 4 MiB UTF-8: ${batchUtf8Bytes[i]}`,
+              );
+            }
+          }
+          assert.ok((batchUtf8Bytes[3] ?? 0) > 4 * 1024 * 1024);
+        }),
+      ).pipe(
+        Effect.provide(
+          harness([sink], undefined, {
+            store: EDASessionStore.InMemorySeeded(sessionId, seeded),
+            checkpoints: SinkCheckpointStore.InMemory,
+          }),
+        ),
+      );
+    },
+  );
+
   for (const cursor of [0, 16, 127, 132]) {
     makeMethods(it).effect(
       `delivers raw wildcard events after cursor ${cursor} without hydration`,

@@ -435,15 +435,20 @@ const makeSinkRegistry = (sinks: ReadonlyArray<EDASink>) =>
       const checkpointRef = yield* SynchronizedRef.make(storedCheckpoint);
       const checkpoint = makeSinkCheckpoint(checkpointStore, sinkName, checkpointRef);
       const slices = sink.state === "none" ? [] : (sink.slices ?? sink.durable?.slices);
-      if (slices !== undefined) {
-        const registeredNames = new Set(reducerRegistry.reducers.map((r) => r.name));
-        const unknown = slices.filter((name) => !registeredNames.has(name));
-        if (unknown.length > 0) {
-          return yield* Effect.die(
-            new Error(
-              `Sink "${sink.name}" declared unregistered reducer slice(s): ${unknown.join(", ")}`,
-            ),
+      if (sink.state !== "none") {
+        const declaredSlices = [...(sink.slices ?? []), ...(sink.durable?.slices ?? [])];
+        if (declaredSlices.length > 0) {
+          const registeredNames = new Set(reducerRegistry.reducers.map((r) => r.name));
+          const unknown = Array.from(
+            new Set(declaredSlices.filter((name) => !registeredNames.has(name))),
           );
+          if (unknown.length > 0) {
+            return yield* Effect.die(
+              new Error(
+                `Sink "${sink.name}" declared unregistered reducer slice(s): ${unknown.join(", ")}`,
+              ),
+            );
+          }
         }
       }
       const scoped =
@@ -917,11 +922,35 @@ const sinkCheckpointCodecError = (operation: string, cause: unknown) =>
 
 const sinkBatchByteBudget = 4 * 1024 * 1024;
 
+const utf8ByteLength = (text: string): number => {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+};
+
 const estimateEventBytes = (entry: CommittedDurableEvent): number => {
   const payload = entry.event.payload;
-  if (typeof payload === "string") return payload.length;
+  if (typeof payload === "string") return utf8ByteLength(payload);
   try {
-    return JSON.stringify(payload)?.length ?? 0;
+    const serialized = JSON.stringify(payload);
+    return serialized === undefined ? 0 : utf8ByteLength(serialized);
   } catch {
     return 0;
   }
@@ -939,9 +968,10 @@ const readCursorBatchThrough = (
     return store.eventsAfter(afterSeq).pipe(
       Stream.takeWhile((event) => {
         if (event.position.seq > throughSeq || batch.length >= batchSize) return false;
-        if (batch.length > 0 && bytes >= sinkBatchByteBudget) return false;
+        const nextBytes = estimateEventBytes(event);
+        if (batch.length > 0 && bytes + nextBytes > sinkBatchByteBudget) return false;
         batch.push(event);
-        bytes += estimateEventBytes(event);
+        bytes += nextBytes;
         return true;
       }),
       Stream.runDrain,

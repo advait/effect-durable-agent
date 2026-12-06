@@ -73,6 +73,7 @@ import {
 import type {
   DurableObjectSessionStorage,
   DurableObjectSessionStoreOptions,
+  DurableObjectSqlCursor,
   DurableObjectSqlStorage,
 } from "./durable-object-storage";
 
@@ -100,6 +101,8 @@ interface DurableObjectEventRow {
 /** Every `_eda_event_log` column a committed event is rebuilt from. */
 const eventLogColumns =
   "seq, event_id, namespace, type, schema_version, created_at_ms, trace_json, fact_json, dedupe_key";
+const eventLogAliasedColumns =
+  "e.seq, e.event_id, e.namespace, e.type, e.schema_version, e.created_at_ms, e.trace_json, e.fact_json, e.dedupe_key";
 
 const contextMessageEventTypes = new Set<string>([
   systemMessageCommittedEventType,
@@ -112,13 +115,13 @@ const contextMessageEventTypes = new Set<string>([
 
 // Fetch sidecars for the bounded page in the same statement. CASE only visits
 // the sidecar index used by the current framework event's encoding.
-const eventLogWithBodies = `SELECT ${eventLogColumns},
-  CASE WHEN namespace = '${effectDurableAgentNamespace}' THEN CASE
-    WHEN type IN (${Array.from(contextMessageEventTypes, (type) => `'${type}'`).join(",")})
+const eventLogWithBodies = `SELECT ${eventLogAliasedColumns},
+  CASE WHEN e.namespace = '${effectDurableAgentNamespace}' THEN CASE
+    WHEN e.type IN (${Array.from(contextMessageEventTypes, (type) => `'${type}'`).join(",")})
       THEN (SELECT payload_json FROM _eda_context_messages WHERE context_seq = e.seq)
-    WHEN type = '${commandAdmittedEventType}'
+    WHEN e.type = '${commandAdmittedEventType}'
       THEN (SELECT payload_json FROM _eda_command_inputs WHERE admitted_seq = e.seq)
-    WHEN type = '${summaryCreatedEventType}'
+    WHEN e.type = '${summaryCreatedEventType}'
       THEN (SELECT payload_json FROM _eda_context_summaries WHERE created_seq = e.seq)
   END END AS body_json
   FROM _eda_event_log e`;
@@ -220,12 +223,12 @@ const readToolCreation = (sql: DurableObjectSqlStorage, id: string) => {
   const row = sql
     .exec<{
       seq: number;
-      fact_json: string;
+      chunked: number;
       run_id: string | null;
       tool_name: string | null;
     }>(
       `SELECT e.seq,
-              CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN e.fact_json ELSE '' END AS fact_json,
+              CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN 1 ELSE 0 END AS chunked,
               CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN NULL ELSE json_extract(e.fact_json, '$.runId') END AS run_id,
               CASE WHEN substr(e.fact_json, 1, 1) = char(10) THEN NULL ELSE COALESCE(json_extract(e.fact_json, '$.toolName'), json_extract(e.fact_json, '$.promptPart.name')) END AS tool_name
          FROM _eda_event_keys k
@@ -239,7 +242,20 @@ const readToolCreation = (sql: DurableObjectSqlStorage, id: string) => {
     )
     .toArray()[0];
   if (row === undefined) return undefined;
-  if (row.fact_json.startsWith(chunkPrefix)) return JSON.parse(storedFact(sql, row));
+  if (row.chunked === 1) {
+    const keys = sql
+      .exec<{ family: string; entity_key: string }>(
+        "SELECT family, entity_key FROM _eda_event_keys WHERE family IN ('run', 'tool') AND seq = ?",
+        row.seq,
+      )
+      .toArray();
+    const runId = keys.find((key) => key.family === "run")?.entity_key;
+    const toolName = keys.find((key) => key.family === "tool")?.entity_key;
+    return {
+      ...(runId === undefined ? {} : { runId }),
+      ...(toolName === undefined ? {} : { toolName }),
+    };
+  }
   return {
     ...(row.run_id === null ? {} : { runId: row.run_id }),
     ...(row.tool_name === null ? {} : { toolName: row.tool_name }),
@@ -829,6 +845,39 @@ const makeCommittedEventStream = (
     }),
   );
 
+const durableObjectEventPageByteBudget = 4 * 1024 * 1024;
+
+const utf8ByteLength = (text: string): number => {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+};
+
+const iterateSqlCursor = <Row>(sqlCursor: DurableObjectSqlCursor<Row>): Iterable<Row> => {
+  const iter = sqlCursor[Symbol.iterator];
+  if (typeof iter === "function") {
+    return { [Symbol.iterator]: () => iter.call(sqlCursor) };
+  }
+  return sqlCursor.toArray();
+};
+
 const readCommittedEventPage = (
   sql: DurableObjectSqlStorage,
   sessionId: SessionId,
@@ -847,35 +896,41 @@ const readCommittedEventPage = (
         return { events: [], next: Option.none() };
       }
 
-      const rows = sql
-        .exec<DurableObjectEventRow>(
-          `
-            ${eventLogWithBodies}
-            WHERE seq > ? AND seq <= ?
-            ORDER BY seq ASC
-            LIMIT ?
-          `,
-          cursor.afterSeq,
-          throughSeq,
-          durableObjectEventReadPageRows,
-        )
-        .toArray();
+      const sqlCursor = sql.exec<DurableObjectEventRow>(
+        `
+          ${eventLogWithBodies}
+          WHERE e.seq > ? AND e.seq <= ?
+          ORDER BY e.seq ASC
+          LIMIT ?
+        `,
+        cursor.afterSeq,
+        throughSeq,
+        durableObjectEventReadPageRows,
+      );
       const events: CommittedDurableEvent[] = [];
       let pageBytes = 0;
-      const durableObjectEventPageByteBudget = 4 * 1024 * 1024;
-      for (const row of rows) {
+      let pendingChunkedRow: DurableObjectEventRow | undefined;
+      for (const row of iterateSqlCursor(sqlCursor)) {
         // A logical chunked fact or large inline row may occupy most of a reader's memory budget.
         // Always yield at least one event so large facts never stall, then resume at its sequence.
         const chunked = row.fact_json.startsWith(chunkPrefix);
-        const rowBytes = row.fact_json.length + (row.body_json?.length ?? 0);
-        if (
-          events.length > 0 &&
-          (chunked || pageBytes + rowBytes > durableObjectEventPageByteBudget)
-        )
+        if (chunked) {
+          if (events.length === 0) pendingChunkedRow = row;
           break;
+        }
+        const rowBytes =
+          utf8ByteLength(row.fact_json) +
+          (row.body_json === null || row.body_json === undefined
+            ? 0
+            : utf8ByteLength(row.body_json));
+        if (events.length > 0 && pageBytes + rowBytes > durableObjectEventPageByteBudget) {
+          break;
+        }
         events.push(rowToCommittedDurableEvent(sql, row, sessionId));
         pageBytes += rowBytes;
-        if (chunked) break;
+      }
+      if (pendingChunkedRow !== undefined) {
+        events.push(rowToCommittedDurableEvent(sql, pendingChunkedRow, sessionId));
       }
       const lastSeq = events.at(-1)?.position.seq ?? cursor.afterSeq;
       return {

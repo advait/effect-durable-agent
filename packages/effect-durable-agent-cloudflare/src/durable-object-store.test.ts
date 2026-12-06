@@ -2059,20 +2059,32 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
       loggedIds: [EVENT_ID_C],
     });
   });
-  it("keeps 1_000_000-byte facts inline, chunks 1_000_001-byte facts with surrogate/BOM preservation, and rejects reserved app key families", async () => {
+  it("keeps 1_000_000-byte facts inline, chunks 1_000_001-byte facts with surrogate/BOM boundary preservation, and rejects reserved app key families", async () => {
     const sqlite = new SqliteDurableObjectStorage();
     const store = await Effect.runPromise(
       DurableObjectSessionStore.make({ sessionId: SESSION_ID, storage: sqlite }),
     );
-    // Exact 1_000_000-byte payload stays inline (0 chunk rows); 1_000_001 bytes chunks cleanly.
     const wrapperBytes = Buffer.byteLength(JSON.stringify({ amount: 1, note: "" }), "utf8");
+    const prefixBytes = Buffer.byteLength('{"amount":1,"note":"', "utf8");
     const exactInline = "a".repeat(1_000_000 - wrapperBytes);
-    const exactOver = `${"a".repeat(1_000_000 - wrapperBytes - 2)}😀\uFEFFz`;
+    const exactOver = "a".repeat(1_000_001 - wrapperBytes);
+    const surrogateBoundary = `${"a".repeat(1_000_000 - prefixBytes - 2)}😀tail`;
+    const bomAtChunkStart = `${"a".repeat(1_000_000 - prefixBytes)}\uFEFFtail`;
+
+    const inlineEvent = counterFact(EVENT_ID_A, exactInline);
+    const overEvent = counterFact(EVENT_ID_B, exactOver);
+    const surrogateEvent = counterFact(EVENT_ID_C, surrogateBoundary);
+    const bomEvent = counterFact(EVENT_ID_D, bomAtChunkStart);
+    expect(Buffer.byteLength(JSON.stringify(inlineEvent.payload), "utf8")).toBe(1_000_000);
+    expect(Buffer.byteLength(JSON.stringify(overEvent.payload), "utf8")).toBe(1_000_001);
+
     await Effect.runPromise(
       store.append({
         entries: [
-          { event: counterFact(EVENT_ID_A, exactInline) },
-          { event: counterFact(EVENT_ID_B, exactOver) },
+          { event: inlineEvent },
+          { event: overEvent },
+          { event: surrogateEvent },
+          { event: bomEvent },
         ],
       }),
     );
@@ -2086,11 +2098,23 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
         "SELECT COUNT(*) AS count FROM _eda_event_payload_chunks WHERE seq = 2",
       )
       .one().count;
+    const bomChunk1 = sqlite.sql
+      .exec<{ chunk_text: string }>(
+        "SELECT chunk_text FROM _eda_event_payload_chunks WHERE seq = 4 AND chunk_index = 1",
+      )
+      .one().chunk_text;
     expect(chunkRowsInline).toBe(0);
-    expect(chunkRowsOver).toBeGreaterThanOrEqual(2);
+    expect(chunkRowsOver).toBe(2);
+    expect(bomChunk1.startsWith("\uFEFF")).toBe(true);
     const replayed = await Effect.runPromise(collect(store));
     expect((replayed[0]?.event.payload as { note?: string } | undefined)?.note).toBe(exactInline);
     expect((replayed[1]?.event.payload as { note?: string } | undefined)?.note).toBe(exactOver);
+    expect((replayed[2]?.event.payload as { note?: string } | undefined)?.note).toBe(
+      surrogateBoundary,
+    );
+    expect((replayed[3]?.event.payload as { note?: string } | undefined)?.note).toBe(
+      bomAtChunkStart,
+    );
 
     // App event key extractors cannot write to reserved framework families.
     const badStore = await Effect.runPromise(
@@ -2101,12 +2125,219 @@ describe("SessionState over DurableObjectSessionStore on SQLite", () => {
       }),
     );
     const exit = await Effect.runPromise(
-      Effect.exit(badStore.append({ entries: [{ event: counterFact(EVENT_ID_C, "hi") }] })),
+      Effect.exit(
+        badStore.append({ entries: [{ event: counterFact(sequentialUuidV7(201), "hi") }] }),
+      ),
     );
     expect(Exit.isFailure(exit)).toBe(true);
     expect(Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "").toContain(
       'reserved framework key family "command"',
     );
+  });
+
+  it("loads command records via SQLite joins on empty and populated journals including after rebase", async () => {
+    const sqlite = new SqliteDurableObjectStorage();
+    const store = await Effect.runPromise(
+      DurableObjectSessionStore.make({ sessionId: SESSION_ID, storage: sqlite }),
+    );
+    expect(await Effect.runPromise(store.loadCommandRecord(CommandId.make(COMMAND_ID_A)))).toBe(
+      undefined,
+    );
+
+    await Effect.runPromise(
+      store.append({
+        entries: [
+          { event: commandAdmitted({ commandId: COMMAND_ID_A, eventId: EVENT_ID_A }) },
+          { event: commandStarted({ commandId: COMMAND_ID_A, eventId: sequentialUuidV7(251) }) },
+          { event: commandCancelled({ commandId: COMMAND_ID_A, eventId: sequentialUuidV7(252) }) },
+          { event: summaryCreated() },
+          {
+            event: ContextRebasedEvent.make({
+              namespace: effectDurableAgentNamespace,
+              type: contextRebasedEventType,
+              schemaVersion: schemaV1,
+              durability: "durable",
+              eventId: EventId.make(EVENT_ID_D),
+              sessionId: SESSION_ID_TYPED,
+              createdAtMs: UnixEpochMillis.make(1_715_000_000_020),
+              payload: {
+                compactionId: CompactionId.make(COMPACTION_ID),
+                contextVersion: ContextVersion.make(1),
+                summaryId: SummaryId.make(SUMMARY_ID),
+                retainedFromContextSeq: SequenceNumber.make(3),
+              },
+            }),
+          },
+        ],
+      }),
+    );
+    const record = await Effect.runPromise(store.loadCommandRecord(CommandId.make(COMMAND_ID_A)));
+    expect(record).toBeDefined();
+    expect(record?.commandId).toBe(COMMAND_ID_A);
+    expect(record?.command?._tag).toBe("StopTurn");
+    expect(Number(record?.admittedSeq)).toBe(1);
+    expect(Number(record?.startedSeq)).toBe(2);
+    expect(record?.terminal?._tag).toBe("Cancelled");
+    expect(Number(record?.terminal?.seq)).toBe(3);
+    expect(await Effect.runPromise(store.loadCommandRecord(CommandId.make(COMMAND_ID_B)))).toBe(
+      undefined,
+    );
+  });
+
+  it("indexes tool completion from a chunked ToolCallCreated without reading payload chunks", async () => {
+    const sqlite = new SqliteDurableObjectStorage();
+    const store = await Effect.runPromise(
+      DurableObjectSessionStore.make({ sessionId: SESSION_ID, storage: sqlite }),
+    );
+    const runId = RunId.make(sequentialUuidV7(301));
+    const created = ToolCallCreatedEvent.make({
+      namespace: effectDurableAgentNamespace,
+      type: toolCallCreatedEventType,
+      schemaVersion: schemaV1,
+      durability: "durable",
+      eventId: EventId.make(EVENT_ID_A),
+      sessionId: SESSION_ID_TYPED,
+      createdAtMs: UnixEpochMillis.make(1_715_000_000_001),
+      payload: {
+        runId,
+        turnId: TurnId.make(sequentialUuidV7(302)),
+        inferenceId: InferenceId.make(sequentialUuidV7(303)),
+        toolCallId: ToolCallId.make(TOOL_CALL_ID),
+        promptPart: Prompt.toolCallPart({
+          id: ProviderPartId.make(PROVIDER_PART_ID),
+          name: ToolName.make("big_tool"),
+          params: { blob: "x".repeat(1_050_000) },
+          providerExecuted: false,
+        }),
+      },
+    });
+    await Effect.runPromise(store.append({ entries: [{ event: created }] }));
+    expect(
+      sqlite.sql
+        .exec<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM _eda_event_payload_chunks WHERE seq = 1",
+        )
+        .one().count,
+    ).toBeGreaterThanOrEqual(2);
+
+    const completion = ToolCallCompletedEvent.make({
+      namespace: effectDurableAgentNamespace,
+      type: toolCallCompletedEventType,
+      schemaVersion: schemaV1,
+      durability: "durable",
+      eventId: EventId.make(EVENT_ID_B),
+      sessionId: SESSION_ID_TYPED,
+      createdAtMs: UnixEpochMillis.make(1_715_000_000_002),
+      payload: {
+        toolCallId: ToolCallId.make(TOOL_CALL_ID),
+        promptPart: Prompt.toolResultPart({
+          id: ProviderPartId.make(PROVIDER_PART_ID),
+          name: ToolName.make("big_tool"),
+          isFailure: false,
+          providerExecuted: false,
+          result: "ok",
+        }),
+      },
+    });
+    sqlite.faults = (query) => {
+      if (query.includes("_eda_event_payload_chunks") && query.includes("SELECT")) {
+        throw new Error("should not read payload chunks when indexing tool completion");
+      }
+    };
+    await Effect.runPromise(store.append({ entries: [{ event: completion }] }));
+    sqlite.faults = undefined;
+
+    const byRun = await Effect.runPromise(
+      store.queryEventsByKey({ family: "run", entityKey: runId }),
+    );
+    const byTool = await Effect.runPromise(
+      store.queryEventsByKey({ family: "tool", entityKey: "big_tool" }),
+    );
+    expect(byRun.map((entry) => Number(entry.position.seq))).toEqual([1, 2]);
+    expect(byTool.map((entry) => Number(entry.position.seq))).toEqual([1, 2]);
+  });
+
+  it("enforces the 4 MiB UTF-8 page byte budget lazily without materializing full 16-row pages", async () => {
+    const sqlite = new SqliteDurableObjectStorage();
+    const writer = await Effect.runPromise(
+      DurableObjectSessionStore.make({ sessionId: SESSION_ID, storage: sqlite }),
+    );
+    // 330_000 CJK chars = 990_000 UTF-8 bytes (330_000 UTF-16 code units), stays inline (< 1_000_000 bytes).
+    const cjkNote = "漢".repeat(330_000);
+    for (let i = 0; i < 12; i += 1) {
+      await Effect.runPromise(
+        writer.append({ entries: [{ event: counterFact(sequentialUuidV7(400 + i), cjkNote) }] }),
+      );
+    }
+    expect(
+      sqlite.sql
+        .exec<{ count: number }>("SELECT COUNT(*) AS count FROM _eda_event_payload_chunks")
+        .one().count,
+    ).toBe(0);
+
+    let toArrayCallsOnPageRead = 0;
+    const steppedPerPage: number[] = [];
+    const lazyStorage: DurableObjectSessionStorage = {
+      transactionSync: sqlite.transactionSync,
+      sql: {
+        exec: <Row = Record<string, unknown>>(
+          query: string,
+          ...bindings: ReadonlyArray<unknown>
+        ): DurableObjectSqlCursor<Row> => {
+          if (!query.includes("WHERE e.seq > ? AND e.seq <= ?")) {
+            return sqlite.sql.exec<Row>(query, ...bindings);
+          }
+          const rows = sqlite.sql.exec<Row>(query, ...bindings).toArray();
+          return {
+            one: () => {
+              throw new Error("unexpected one()");
+            },
+            toArray: () => {
+              toArrayCallsOnPageRead += 1;
+              return rows;
+            },
+            [Symbol.iterator]: function* () {
+              let stepped = 0;
+              try {
+                for (const row of rows) {
+                  stepped += 1;
+                  yield row;
+                }
+              } finally {
+                steppedPerPage.push(stepped);
+              }
+            },
+          };
+        },
+      },
+    };
+    const reader = await Effect.runPromise(
+      DurableObjectSessionStore.make({ sessionId: SESSION_ID, storage: lazyStorage }),
+    );
+    const pageSizes: number[] = [];
+    const pageUtf8Bytes: number[] = [];
+    const seqs: number[] = [];
+    await Effect.runPromise(
+      reader.eventsAfter(SequenceNumber.make(0)).pipe(
+        Stream.runForEachArray((chunk) =>
+          Effect.sync(() => {
+            pageSizes.push(chunk.length);
+            let bytes = 0;
+            for (const entry of chunk) {
+              seqs.push(Number(entry.position.seq));
+              bytes += Buffer.byteLength(JSON.stringify(entry.event.payload), "utf8");
+            }
+            pageUtf8Bytes.push(bytes);
+          }),
+        ),
+      ),
+    );
+    expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(pageSizes).toEqual([4, 4, 4]);
+    expect(pageUtf8Bytes.every((bytes) => bytes <= 4 * 1024 * 1024)).toBe(true);
+    expect(toArrayCallsOnPageRead).toBe(0);
+    // Page 1 and 2 step 5 rows (break on the 5th before decoding); page 3 steps the last 4.
+    expect(steppedPerPage).toEqual([5, 5, 4]);
   });
 });
 
@@ -2350,10 +2581,13 @@ const makeFakeDurableObjectSql = () => {
       }
 
       if (
-        normalized.includes(
+        (normalized.includes(
           "SELECT SEQ, EVENT_ID, NAMESPACE, TYPE, SCHEMA_VERSION, CREATED_AT_MS, TRACE_JSON, FACT_JSON",
-        ) &&
-        normalized.includes("WHERE SEQ > ?")
+        ) ||
+          normalized.includes(
+            "SELECT E.SEQ, E.EVENT_ID, E.NAMESPACE, E.TYPE, E.SCHEMA_VERSION, E.CREATED_AT_MS, E.TRACE_JSON, E.FACT_JSON",
+          )) &&
+        (normalized.includes("WHERE SEQ > ?") || normalized.includes("WHERE E.SEQ > ?"))
       ) {
         const [afterSeq, throughSeq, limit] = bindings;
         const numericAfterSeq = Number(afterSeq);

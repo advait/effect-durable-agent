@@ -1704,10 +1704,13 @@ class FakeDurableObjectStorage implements EDASessionDurableObjectStorage {
     }
 
     if (
-      normalized.includes(
+      (normalized.includes(
         "SELECT SEQ, EVENT_ID, NAMESPACE, TYPE, SCHEMA_VERSION, CREATED_AT_MS, TRACE_JSON, FACT_JSON",
-      ) &&
-      normalized.includes("WHERE SEQ > ?")
+      ) ||
+        normalized.includes(
+          "SELECT E.SEQ, E.EVENT_ID, E.NAMESPACE, E.TYPE, E.SCHEMA_VERSION, E.CREATED_AT_MS, E.TRACE_JSON, E.FACT_JSON",
+        )) &&
+      (normalized.includes("WHERE SEQ > ?") || normalized.includes("WHERE E.SEQ > ?"))
     ) {
       const [afterSeq, throughSeq, limit] = bindings;
       const numericAfterSeq = Number(afterSeq);
