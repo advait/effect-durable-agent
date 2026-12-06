@@ -142,6 +142,7 @@ export interface EDASessionRuntimeOptions extends EDAMiddlewareOptions {
 interface RuntimeState {
   readonly runtime: ManagedRuntime.ManagedRuntime<EDARuntime, SessionCommandAdmissionError>;
   readonly sessionId: SessionId;
+  pendingColdLeaseReconcile: boolean;
 }
 
 /** Owns the disposable ManagedRuntime and nothing about WebSocket transport. */
@@ -198,20 +199,51 @@ export class EDASessionRuntime {
     return this.state?.sessionId === sessionId;
   }
 
-  async prepare(sessionId: SessionId): Promise<void> {
-    await this.get(sessionId);
+  async prepare(
+    sessionId: SessionId,
+    options?: { readonly deferLeaseReconcile?: boolean },
+  ): Promise<void> {
+    const state = await this.get(sessionId);
+    if (!options?.deferLeaseReconcile) {
+      await this.reconcileColdLeaseIfNeeded(state);
+    }
   }
 
   /** Deliver a coordinator lease grant (`unblock`) into this session's runtime. */
   grantLease(grant: EDALeaseGrantInput): Promise<EDALeaseGrantResult> {
-    return this.run(grant.sessionId, (eda) => eda.grantLease(grant));
+    return this.runGrantLease(grant.sessionId, (eda) => eda.grantLease(grant));
+  }
+
+  /**
+   * Deliver a coordinator `grantLease` RPC without racing a speculative startup `acquire()`
+   * on an evicted DO woken directly by the grant. If the grant is rejected while a different
+   * hydrated `AwaitingLease` remains pending, reconciles it afterward.
+   */
+  async runGrantLease(
+    sessionId: SessionId,
+    operation: (runtime: EDARuntimeShape) => Effect.Effect<EDALeaseGrantResult, unknown>,
+  ): Promise<EDALeaseGrantResult> {
+    const result = await this.run(sessionId, operation, { deferLeaseReconcile: true });
+    const current = this.state;
+    if (current !== undefined && current.sessionId === sessionId) {
+      if (result._tag === "Accepted") {
+        current.pendingColdLeaseReconcile = false;
+      } else if (current.pendingColdLeaseReconcile) {
+        await this.reconcileColdLeaseIfNeeded(current);
+      }
+    }
+    return result;
   }
 
   async run<A>(
     sessionId: SessionId,
     operation: (runtime: EDARuntimeShape) => Effect.Effect<A, unknown>,
+    options?: { readonly deferLeaseReconcile?: boolean },
   ): Promise<A> {
     const state = await this.get(sessionId);
+    if (!options?.deferLeaseReconcile) {
+      await this.reconcileColdLeaseIfNeeded(state);
+    }
     const result = await state.runtime.runPromiseExit(
       Effect.gen(function* () {
         return yield* operation(yield* EDARuntime);
@@ -221,6 +253,20 @@ export class EDASessionRuntime {
     if (Cause.hasDies(result.cause) || hasEDASessionStoreError(result.cause))
       await this.invalidate(state, Cause.pretty(result.cause));
     return Effect.runPromise(Effect.failCause(result.cause));
+  }
+
+  private async reconcileColdLeaseIfNeeded(state: RuntimeState): Promise<void> {
+    if (!state.pendingColdLeaseReconcile || this.state !== state) return;
+    state.pendingColdLeaseReconcile = false;
+    const result = await state.runtime.runPromiseExit(
+      Effect.flatMap(EDARuntime, (eda) => eda.reconcileAwaitingLease()),
+    );
+    if (Exit.isFailure(result)) {
+      if (Cause.hasDies(result.cause) || hasEDASessionStoreError(result.cause)) {
+        await this.invalidate(state, Cause.pretty(result.cause));
+      }
+      await Effect.runPromise(Effect.failCause(result.cause));
+    }
   }
 
   async alarm(sessionId?: SessionId): Promise<void> {
@@ -366,6 +412,7 @@ export class EDASessionRuntime {
         compactionPolicyLayer: this.options.compactionPolicyLayer,
         keepAlive: this.keepAlive,
         maxConsecutiveRecoveries: this.options.maxConsecutiveRecoveries,
+        deferStartupLeaseReconcile: true,
         modelResolverLayer: this.options.modelResolverLayer,
         promptProjectorLayer: this.options.promptProjectorLayer,
         reducers: this.options.reducers,
@@ -381,13 +428,17 @@ export class EDASessionRuntime {
         transcript: resolveFactory(this.options.transcript, sessionId),
       }),
     );
-    const state = { runtime, sessionId } satisfies RuntimeState;
     try {
       const snapshot = await runtime.runPromise(Effect.flatMap(EDARuntime, (r) => r.snapshot()));
       this.lastSeq = snapshot.state.lastSeq;
       this.consecutiveNoProgress = 0;
       this.generation++;
-      return state;
+      return {
+        runtime,
+        sessionId,
+        pendingColdLeaseReconcile:
+          this.options.leaseMiddleware !== undefined && snapshot.state.awaitingLease !== undefined,
+      } satisfies RuntimeState;
     } catch (error) {
       await runtime.dispose().catch(() => undefined);
       throw error;

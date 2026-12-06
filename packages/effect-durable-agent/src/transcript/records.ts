@@ -755,10 +755,17 @@ const envelopeToFlat = (envelope: TranscriptRecordEnvelope): Record<string, unkn
   };
 };
 
+const isAwaitingLeaseUserRecord = (kind: unknown, body: Record<string, unknown>): boolean =>
+  kind === "user" &&
+  typeof body.state === "object" &&
+  body.state !== null &&
+  (body.state as { readonly _tag?: unknown })._tag === "AwaitingLease";
+
 const flatToEnvelope = (record: Record<string, unknown>): TranscriptRecordEnvelope => {
   const { kind, id, updatedSeq, position, ...body } = record;
+  const format = isAwaitingLeaseUserRecord(kind, body) ? transcriptRecordEnvelopeFormat : 1;
   return Schema.decodeUnknownSync(TranscriptRecordEnvelope)({
-    format: transcriptRecordEnvelopeFormat,
+    format,
     kind,
     id,
     updatedSeq,

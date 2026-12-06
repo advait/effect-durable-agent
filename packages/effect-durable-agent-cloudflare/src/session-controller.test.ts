@@ -379,7 +379,7 @@ describe("EDASessionController", () => {
     try {
       expect(await controller.migrateAndCheckpoint({ sessionId })).toMatchObject({
         status: "empty",
-        schemaVersion: 6,
+        schemaVersion: 7,
         headSeq: 0,
         checkpointsWritten: 0,
       });
@@ -392,11 +392,11 @@ describe("EDASessionController", () => {
       });
       await Effect.runPromise(store.append({ entries: [{ event: admission }] }));
       storage.db.exec(
-        "DROP TABLE _eda_event_keys; DROP TABLE _eda_event_payload_chunks; DROP TABLE _eda_reducer_checkpoint_chunks; DELETE FROM _eda_schema_migrations WHERE id >= 5",
+        "DROP TABLE _eda_event_keys; DROP TABLE _eda_event_payload_chunks; DROP TABLE _eda_reducer_checkpoint_chunks; DROP TABLE _eda_lease_request_seq; DELETE FROM _eda_schema_migrations WHERE id >= 5",
       );
       expect(await controller.migrateAndCheckpoint({ sessionId })).toMatchObject({
         status: "migrated",
-        schemaVersion: 6,
+        schemaVersion: 7,
         headSeq: 1,
         checkpointsWritten: 2,
       });
@@ -635,8 +635,8 @@ describe("EDASessionController", () => {
     await Effect.runPromise(EDASessionController.migrate(storage));
     await Effect.runPromise(EDASessionController.migrate(storage));
 
-    expect(storage.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6]);
-    expect(storage.migrationInsertCount).toBe(6);
+    expect(storage.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(storage.migrationInsertCount).toBe(7);
     expect(storage.createdReducerCheckpointTable).toBe(true);
   });
 
@@ -2443,7 +2443,7 @@ describe("EDASessionController across eviction", () => {
     object.storage.db.close();
   });
 
-  it("EDASessionController supports async lease middleware: hibernates in AwaitingLease, recovers with monotonic requestId after eviction, and accepts grantLease", async () => {
+  it("EDASessionController woken directly by grantLease after eviction in AwaitingLease(req1) accepts on FIRST try with 0 extra acquire calls and no FIFO rotation", async () => {
     const object = new EvictableSessionObject();
     const acquired: Array<number> = [];
     const released: Array<number> = [];
@@ -2471,38 +2471,21 @@ describe("EDASessionController across eviction", () => {
     expect(awaitingSnap.state.commandQueues.pendingQueue).toEqual([]);
     expect(object.types()).not.toContain("RunSchedulingRequested");
 
-    // Durable Object hibernates cleanly while AwaitingLease (at most 1 final idle alarm clears it)
+    // Durable Object hibernates cleanly while AwaitingLease
     await quiesce();
     expect(await object.sleep()).toBeLessThanOrEqual(1);
     expect(object.storage.alarm).toBeNull();
     expect(object.keepAlive?.activeLeaseCount).toBe(0);
+    expect(acquired).toEqual([1]);
 
-    // Evict while AwaitingLease(1), restart, verify RunLeaseCancelled + fresh requestId 2
+    // Evict DO while AwaitingLease(1), then wake DIRECTLY via grantLease(1, 501)!
     object.evict();
     const second = await object.start({ leaseMiddleware });
-    await second.snapshot({ sessionId });
-    const deadline = Date.now() + 2_000;
-    while ((await second.snapshot({ sessionId })).state.awaitingLease?.requestId !== 2) {
-      if (Date.now() > deadline) throw new Error("Timed out waiting for req2");
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    }
-
-    // Stale pre-eviction grantLease(1, 501) is rejected and releases 501
-    const stale = await second.grantLease({
+    const accepted = await second.grantLease({
       sessionId,
       commandId: CommandId.make(firstCommand),
       requestId: LeaseRequestId.make(1),
       leaseToken: LeaseToken.make(501),
-    });
-    expect(stale).toEqual({ _tag: "Rejected", reason: "stale" });
-    expect(released).toEqual([501]);
-
-    // Fresh grantLease(2, 502) is accepted, completes command, and releases 502
-    const accepted = await second.grantLease({
-      sessionId,
-      commandId: CommandId.make(firstCommand),
-      requestId: LeaseRequestId.make(2),
-      leaseToken: LeaseToken.make(502),
     });
     expect(accepted).toEqual({ _tag: "Accepted" });
 
@@ -2511,9 +2494,178 @@ describe("EDASessionController across eviction", () => {
       commandId: CommandId.make(firstCommand),
     });
     expect(terminal.event.type).toBe("CommandCompleted");
-    expect(acquired).toEqual([1, 2]);
-    expect(released).toEqual([501, 502]);
+    // ZERO extra acquire() calls and ZERO RunLeaseCancelled events!
+    expect(acquired).toEqual([1]);
+    expect(object.types()).not.toContain("RunLeaseCancelled");
+    expect(released).toEqual([501]);
     expect(object.types()).not.toContain("RunSchedulingRequested");
+    expect(await object.sleep()).toBeLessThanOrEqual(1);
+    await second.dispose();
+    object.storage.db.close();
+  });
+
+  it("EDASessionController preserves AwaitingLease(req1) on non-grant wake, and bumps to req2 on Stale (crash + TTL expiry) rejecting stale req1 grant", async () => {
+    const object = new EvictableSessionObject();
+    const acquired: Array<number> = [];
+    const released: Array<number> = [];
+    let expireReq1 = false;
+    const leaseMiddleware = EDALeaseMiddleware.make({
+      staleBackoffMs: [5, 10],
+      acquire: (ctx) => {
+        acquired.push(ctx.requestId);
+        if (expireReq1 && ctx.requestId === 1) {
+          return Effect.succeed({ _tag: "Stale", requestId: ctx.requestId });
+        }
+        return Effect.succeed({ _tag: "Wait", requestId: ctx.requestId, position: 1 });
+      },
+      release: (input) => {
+        released.push(input.leaseToken);
+        return Effect.void;
+      },
+      cancelWaiter: () => Effect.void,
+    });
+
+    const first = await object.start({ leaseMiddleware });
+    await first.submit({ sessionId, command: message(firstCommand, "hello ttl") });
+    await object.waitFor("RunLeaseAwaited");
+    await quiesce();
+    expect(await object.sleep()).toBeLessThanOrEqual(1);
+
+    // 1. Evict & wake via snapshot while coordinator still holds req1 -> idempotent acquire(1), stays at req1!
+    object.evict();
+    const second = await object.start({ leaseMiddleware });
+    const afterWake = await second.snapshot({ sessionId });
+    expect(afterWake.state.awaitingLease?.requestId).toBe(1);
+    const deadline1 = Date.now() + 2_000;
+    while (acquired.length < 2) {
+      if (Date.now() > deadline1) throw new Error("Timed out waiting for idempotent acquire(1)");
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    expect(acquired).toEqual([1, 1]);
+    expect(object.types()).not.toContain("RunLeaseCancelled");
+    await quiesce();
+    expect(await object.sleep()).toBeLessThanOrEqual(1);
+
+    // 2. Evict & wake after coordinator TTL expired req1 -> acquire(1) returns Stale -> bumps to req2!
+    expireReq1 = true;
+    object.evict();
+    const third = await object.start({ leaseMiddleware });
+    await third.snapshot({ sessionId });
+    const deadline2 = Date.now() + 2_000;
+    while (
+      (await third.snapshot({ sessionId })).state.awaitingLease?.requestId !== 2 ||
+      acquired.length < 4
+    ) {
+      if (Date.now() > deadline2) throw new Error("Timed out waiting for req2 after Stale");
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    expect(acquired).toEqual([1, 1, 1, 2]);
+    expect(object.types()).toContain("RunLeaseCancelled");
+
+    // Stale grantLease(1, 601) is rejected and releases 601
+    const stale = await third.grantLease({
+      sessionId,
+      commandId: CommandId.make(firstCommand),
+      requestId: LeaseRequestId.make(1),
+      leaseToken: LeaseToken.make(601),
+    });
+    expect(stale).toEqual({ _tag: "Rejected", reason: "stale" });
+    expect(released).toEqual([601]);
+
+    // Fresh grantLease(2, 602) succeeds and releases 602 on completion
+    const accepted = await third.grantLease({
+      sessionId,
+      commandId: CommandId.make(firstCommand),
+      requestId: LeaseRequestId.make(2),
+      leaseToken: LeaseToken.make(602),
+    });
+    expect(accepted).toEqual({ _tag: "Accepted" });
+    const terminal = await third.blockOnCommand({
+      sessionId,
+      commandId: CommandId.make(firstCommand),
+    });
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(released).toEqual([601, 602]);
+    expect(await object.sleep()).toBeLessThanOrEqual(1);
+    await third.dispose();
+    object.storage.db.close();
+  });
+
+  it("EDASessionController persists monotonic lease requestId in SQLite across eviction during suspended Acquiring (Sol #2)", async () => {
+    const object = new EvictableSessionObject();
+    const acquired: Array<number> = [];
+    const released: Array<number> = [];
+    let notifyFirstAcquire: () => void = () => undefined;
+    const firstAcquireStarted = new Promise<void>((resolve) => {
+      notifyFirstAcquire = resolve;
+    });
+
+    const firstLease = EDALeaseMiddleware.make({
+      acquire: (ctx) => {
+        acquired.push(ctx.requestId);
+        notifyFirstAcquire();
+        return Effect.never;
+      },
+      release: (input) => {
+        released.push(input.leaseToken);
+        return Effect.void;
+      },
+      cancelWaiter: () => Effect.void,
+    });
+
+    const first = await object.start({ leaseMiddleware: firstLease });
+    await first.submit({ sessionId, command: message(firstCommand, "crash during acquiring") });
+    await firstAcquireStarted;
+    expect(acquired).toEqual([1]);
+    expect(object.types()).not.toContain("RunLeaseAwaited");
+    expect(object.types()).not.toContain("RunStarted");
+
+    // Evict BEFORE any lease event commits!
+    object.evict();
+
+    const secondLease = EDALeaseMiddleware.make({
+      acquire: (ctx) => {
+        acquired.push(ctx.requestId);
+        return Effect.succeed({ _tag: "Wait", requestId: ctx.requestId, position: 1 });
+      },
+      release: (input) => {
+        released.push(input.leaseToken);
+        return Effect.void;
+      },
+      cancelWaiter: () => Effect.void,
+    });
+
+    const second = await object.start({ leaseMiddleware: secondLease });
+    await second.snapshot({ sessionId });
+    await object.waitFor("RunLeaseAwaited");
+    // Must allocate req2 = 2 > 1 from _eda_lease_request_seq!
+    expect(acquired).toEqual([1, 2]);
+    expect((await second.snapshot({ sessionId })).state.awaitingLease?.requestId).toBe(2);
+
+    // Delayed pre-crash grantLease(1, 701) MUST be rejected and release 701
+    const stale = await second.grantLease({
+      sessionId,
+      commandId: CommandId.make(firstCommand),
+      requestId: LeaseRequestId.make(1),
+      leaseToken: LeaseToken.make(701),
+    });
+    expect(stale).toEqual({ _tag: "Rejected", reason: "stale" });
+    expect(released).toEqual([701]);
+
+    // Fresh grantLease(2, 702) completes cleanly
+    const accepted = await second.grantLease({
+      sessionId,
+      commandId: CommandId.make(firstCommand),
+      requestId: LeaseRequestId.make(2),
+      leaseToken: LeaseToken.make(702),
+    });
+    expect(accepted).toEqual({ _tag: "Accepted" });
+    const terminal = await second.blockOnCommand({
+      sessionId,
+      commandId: CommandId.make(firstCommand),
+    });
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(released).toEqual([701, 702]);
     expect(await object.sleep()).toBeLessThanOrEqual(1);
     await second.dispose();
     object.storage.db.close();

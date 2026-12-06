@@ -190,16 +190,18 @@ export class EDASessionController<ProjectionState extends object = never> {
   }
 
   /** Trusted coordinator lease-grant (`unblock`) ingress. */
-  grantLease(
+  async grantLease(
     grant: EDALeaseGrantInput & { readonly trace?: EDATraceMetadata },
   ): Promise<EDALeaseGrantResult> {
     const parent = grant.trace?.parent;
-    return this.run(grant.sessionId, (eda) => {
+    const result = await this.runtime.runGrantLease(grant.sessionId, (eda) => {
       const operation = eda.grantLease(grant);
       return parent === undefined || parent === null
         ? operation
         : operation.pipe(Effect.withParentSpan(toEdaExternalSpan(parent)));
     });
+    await this.webSockets.flushDeferredCatchUp(grant.sessionId);
+    return result;
   }
 
   submit(input: EDASessionSubmitInput): Promise<CommittedDurableEvent> {

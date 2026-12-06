@@ -17,11 +17,13 @@ import { projectBatches, testDefinition } from "../transcript/transcript-testkit
 import {
   EDALeaseError,
   EDALeaseMiddleware,
+  EDAPolicyMiddleware,
   type EDALeaseAcquireContext,
   type EDALeaseCancelWaiterInput,
   type EDALeaseReleaseInput,
 } from "./middleware";
 import { EDARuntime } from "./runtime";
+import { EDASessionStore } from "./session-store";
 import { RunSchedulingWakeup } from "./run-scheduling-wakeup";
 import { makeEdaTestLayer } from "../testkit/layers";
 
@@ -541,7 +543,7 @@ describe("EDALeaseMiddleware", () => {
     expect(released[0]?.leaseToken).toBe(55);
   });
 
-  it("crash recovery while AwaitingLease(req1) emits RunLeaseCancelled, re-acquires with req2 > req1 without incrementing consecutiveRecoveries, and rejects stale grantLease(req1)", async () => {
+  it("restart while AwaitingLease(req1) keeps req1 on Wait (FIFO preserved), and bumps to req2 on Stale (TTL expiry) rejecting stale req1 grant (Opus B1)", async () => {
     const acquired1: Array<number> = [];
     const firstLease = EDALeaseMiddleware.make({
       acquire: (ctx) => {
@@ -582,12 +584,76 @@ describe("EDALeaseMiddleware", () => {
 
     expect(acquired1).toEqual([1]);
 
-    // Restart over persisted events (simulating DO crash + cold start)
+    // 1. Restart where coordinator still holds req1 -> idempotent acquire(1) returns Wait(1),
+    //    ZERO RunLeaseCancelled events, and grantLease(1, tok) is accepted!
+    const acquiredKeep: Array<number> = [];
+    const releasedKeep: Array<EDALeaseReleaseInput> = [];
+    const keepLayer = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          seedEvents: crashedEvents,
+          ids: Array.from(
+            { length: 200 },
+            (_, i) => `018f6bd5-2f2a-7b1e-8f1f-${String(i + 1).padStart(12, "0")}`,
+          ),
+          parts: [textStream("preserved fifo ok")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) => {
+              acquiredKeep.push(ctx.requestId);
+              return Effect.succeed({ _tag: "Wait", requestId: ctx.requestId });
+            },
+            release: (input) => {
+              releasedKeep.push(input);
+              return Effect.void;
+            },
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const preserved = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        yield* waitUntil(Effect.sync(() => (acquiredKeep.length >= 1 ? true : undefined)));
+        const snap = yield* runtime.snapshot();
+        expect(snap.state.awaitingLease?.requestId).toBe(1);
+        const granted = yield* runtime.grantLease({
+          sessionId: SESSION_ID,
+          commandId: CMD_1,
+          requestId: LeaseRequestId.make(1),
+          leaseToken: LeaseToken.make(100),
+        });
+        expect(granted).toEqual({ _tag: "Accepted" });
+        const terminal = yield* runtime.blockOnCommand(CMD_1);
+        yield* waitUntil(Effect.sync(() => (releasedKeep.length >= 1 ? true : undefined)));
+        const after = yield* runtime.snapshot();
+        const events = Array.from(
+          yield* (yield* runtime.eventsAfter(SequenceNumber.make(0))).pipe(
+            Stream.take(after.state.lastSeq),
+            Stream.runCollect,
+          ),
+        );
+        return { terminal, events };
+      }),
+    ).pipe(Effect.provide(keepLayer), Effect.runPromise);
+
+    expect(acquiredKeep).toEqual([1]);
+    expect(preserved.terminal.event.type).toBe("CommandCompleted");
+    expect(preserved.events.some((e) => e.event.type === "RunLeaseCancelled")).toBe(false);
+    expect(releasedKeep.map((r) => r.leaseToken)).toEqual([100]);
+
+    // 2. Restart after coordinator TTL expiry -> acquire(1) returns Stale -> commits
+    //    [RunLeaseCancelled(1, "stale"), RunLeaseAwaited(2)] without burning consecutiveRecoveries!
     const acquired2: Array<number> = [];
     const released2: Array<EDALeaseReleaseInput> = [];
     const secondLease = EDALeaseMiddleware.make({
       acquire: (ctx) => {
         acquired2.push(ctx.requestId);
+        if (ctx.requestId === 1) {
+          return Effect.succeed({ _tag: "Stale", requestId: ctx.requestId });
+        }
         return Effect.succeed({ _tag: "Wait", requestId: ctx.requestId });
       },
       release: (input) => {
@@ -606,7 +672,7 @@ describe("EDALeaseMiddleware", () => {
             { length: 200 },
             (_, i) => `018f6bd5-2f2a-7b1e-8f20-${String(i + 1).padStart(12, "0")}`,
           ),
-          parts: [textStream("recovered after restart")],
+          parts: [textStream("recovered after ttl expiry")],
           leaseMiddleware: secondLease,
         }),
       ),
@@ -618,7 +684,11 @@ describe("EDALeaseMiddleware", () => {
         const afterRestart = yield* waitUntil(
           runtime
             .snapshot()
-            .pipe(Effect.map((s) => (s.state.awaitingLease?.requestId === 2 ? s : undefined))),
+            .pipe(
+              Effect.map((s) =>
+                s.state.awaitingLease?.requestId === 2 && acquired2.length >= 2 ? s : undefined,
+              ),
+            ),
         );
         const consecutiveRecoveries = afterRestart.state.commands.get(CMD_1)?.consecutiveRecoveries;
 
@@ -659,7 +729,7 @@ describe("EDALeaseMiddleware", () => {
       }),
     ).pipe(Effect.provide(secondLayer), Effect.runPromise);
 
-    expect(acquired2).toEqual([2]);
+    expect(acquired2).toEqual([1, 2]);
     expect(consecutiveRecoveries).toBeUndefined();
     expect(terminal.event.type).toBe("CommandCompleted");
     expect(
@@ -667,7 +737,7 @@ describe("EDALeaseMiddleware", () => {
         (e) =>
           e.event.type === "RunLeaseCancelled" &&
           e.event.payload.requestId === 1 &&
-          e.event.payload.reason === "runtime-restart",
+          e.event.payload.reason === "stale",
       ),
     ).toBe(true);
     expect(released2.map((r) => r.leaseToken)).toEqual([101, 102]);
@@ -813,5 +883,791 @@ describe("EDALeaseMiddleware", () => {
         commandId: CMD_1,
       },
     ]);
+  });
+
+  it("Sol #1: does NOT release an active lease when late acquire() returns the SAME leaseToken already started by grantLease()", async () => {
+    const acquireStarted = Effect.runSync(Deferred.make<void>());
+    const resolveAcquire = Effect.runSync(Deferred.make<void>());
+    const streamGate = Effect.runSync(Deferred.make<void>());
+    const released: Array<EDALeaseReleaseInput> = [];
+    const tok1 = LeaseToken.make(901);
+
+    const leaseMiddleware = EDALeaseMiddleware.make({
+      acquire: (ctx) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(acquireStarted, undefined);
+          yield* Deferred.await(resolveAcquire);
+          return { _tag: "Granted" as const, requestId: ctx.requestId, leaseToken: tok1 };
+        }),
+      release: (input) => {
+        released.push(input);
+        return Effect.void;
+      },
+      cancelWaiter: () => Effect.void,
+    });
+
+    const gatedStream = Stream.unwrap(
+      Deferred.await(streamGate).pipe(Effect.as(textStream("sol1 ok"))),
+    );
+
+    const layer = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          parts: [gatedStream],
+          leaseMiddleware,
+        }),
+      ),
+    );
+
+    const terminal = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        yield* runtime.submit(submitCmd(CMD_1, "race granted"));
+        yield* Deferred.await(acquireStarted);
+
+        // Start run via grantLease(req1, tok1) while acquire(req1) is still suspended
+        const grantRes = yield* runtime.grantLease({
+          sessionId: SESSION_ID,
+          commandId: CMD_1,
+          requestId: LeaseRequestId.make(1),
+          leaseToken: tok1,
+        });
+        expect(grantRes).toEqual({ _tag: "Accepted" });
+
+        // Now resolve acquire(req1) with Granted(req1, tok1) while run is STILL running
+        yield* Deferred.succeed(resolveAcquire, undefined);
+        for (let i = 0; i < 10; i++) yield* Effect.yieldNow;
+
+        // CRITICAL: release MUST NOT be called while the active run holds tok1!
+        expect(released).toEqual([]);
+
+        // Complete the run and assert tok1 is released ONCE on RunCompleted
+        yield* Deferred.succeed(streamGate, undefined);
+        const terminal = yield* runtime.blockOnCommand(CMD_1);
+        yield* waitUntil(Effect.sync(() => (released.length >= 1 ? true : undefined)));
+        return terminal;
+      }),
+    ).pipe(Effect.provide(layer), Effect.runPromise);
+
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(released).toHaveLength(1);
+    expect(released[0]?.leaseToken).toBe(tok1);
+    expect(released[0]?.reason).toBe("run-completed");
+  });
+
+  it("Sol #2: durable monotonic requestId allocator never reuses req1 after crash during suspended Acquiring", async () => {
+    const sharedStore = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          return yield* EDASessionStore;
+        }).pipe(Effect.provide(EDASessionStore.InMemory(SESSION_ID))),
+      ),
+    );
+    const sharedStoreLayer = Layer.succeed(EDASessionStore, sharedStore);
+
+    const acquire1Started = Effect.runSync(Deferred.make<void>());
+    const acquired1: Array<number> = [];
+    const firstLayer = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          sessionStoreLayer: sharedStoreLayer,
+          parts: [textStream("unused")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) =>
+              Effect.gen(function* () {
+                acquired1.push(ctx.requestId);
+                yield* Deferred.succeed(acquire1Started, undefined);
+                return yield* Effect.never;
+              }),
+            release: () => Effect.void,
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    // Crash #1: scope closes while acquire(req1) is suspended BEFORE any lease event commits
+    await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        yield* runtime.submit(submitCmd(CMD_1, "crash before any lease event"));
+        yield* Deferred.await(acquire1Started);
+      }),
+    ).pipe(Effect.provide(firstLayer), Effect.runPromise);
+    expect(acquired1).toEqual([1]);
+
+    // Restart against the SAME persistent store -> MUST allocate req2 = 2 > 1!
+    const acquired2: Array<number> = [];
+    const released2: Array<EDALeaseReleaseInput> = [];
+    const secondLayer = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          sessionStoreLayer: sharedStoreLayer,
+          ids: Array.from(
+            { length: 200 },
+            (_, i) => `018f6bd5-2f2a-7b1e-8f21-${String(i + 1).padStart(12, "0")}`,
+          ),
+          parts: [textStream("sol2 ok")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) => {
+              acquired2.push(ctx.requestId);
+              return Effect.succeed({ _tag: "Wait", requestId: ctx.requestId });
+            },
+            release: (input) => {
+              released2.push(input);
+              return Effect.void;
+            },
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const terminal = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const snap = yield* waitUntil(
+          runtime
+            .snapshot()
+            .pipe(Effect.map((s) => (s.state.awaitingLease !== undefined ? s : undefined))),
+        );
+        expect(snap.state.awaitingLease?.requestId).toBe(2);
+
+        // Delayed pre-crash grantLease(1, 111) MUST be rejected and release 111!
+        const staleGrant = yield* runtime.grantLease({
+          sessionId: SESSION_ID,
+          commandId: CMD_1,
+          requestId: LeaseRequestId.make(1),
+          leaseToken: LeaseToken.make(111),
+        });
+        expect(staleGrant).toEqual({ _tag: "Rejected", reason: "stale" });
+        expect(released2.map((r) => r.leaseToken)).toEqual([111]);
+
+        const freshGrant = yield* runtime.grantLease({
+          sessionId: SESSION_ID,
+          commandId: CMD_1,
+          requestId: LeaseRequestId.make(2),
+          leaseToken: LeaseToken.make(112),
+        });
+        expect(freshGrant).toEqual({ _tag: "Accepted" });
+        const terminal = yield* runtime.blockOnCommand(CMD_1);
+        yield* waitUntil(Effect.sync(() => (released2.length >= 2 ? true : undefined)));
+        return terminal;
+      }),
+    ).pipe(Effect.provide(secondLayer), Effect.runPromise);
+
+    expect(acquired2).toEqual([2]);
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(released2.map((r) => r.leaseToken)).toEqual([111, 112]);
+  });
+
+  it("Opus B2 + Sol #3: double crash during recovery keeps durable Recovery AwaitingLease intact without cancelling the command", async () => {
+    const inferenceStarted = Effect.runSync(Deferred.make<void>());
+    const hangingStream = Stream.unwrap(
+      Deferred.succeed(inferenceStarted, undefined).pipe(Effect.as(Stream.never)),
+    );
+
+    // Run 1: start inference with tok1, then crash #1 mid-inference
+    const layer1 = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          parts: [hangingStream],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) =>
+              Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(10),
+              }),
+            release: () => Effect.void,
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const eventsAfterCrash1 = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        yield* runtime.submit(submitCmd(CMD_1, "double crash recovery"));
+        yield* Deferred.await(inferenceStarted);
+        const snap = yield* waitUntil(
+          runtime.snapshot().pipe(Effect.map((s) => (s.state.inferences.size > 0 ? s : undefined))),
+        );
+        return Array.from(
+          yield* (yield* runtime.eventsAfter(SequenceNumber.make(0))).pipe(
+            Stream.take(snap.state.lastSeq),
+            Stream.runCollect,
+          ),
+        ).map((e) => e.event);
+      }),
+    ).pipe(Effect.provide(layer1), Effect.runPromise);
+
+    // Restart #1: recoverSession atomically commits [InferenceFailed, TurnFailed, RunFailed,
+    // RunLeaseAwaited(req2, work: Recovery), RecoveryCompleted(no continuation)];
+    // then crash #2 while recovery acquire(req2) is suspended!
+    const recoveryAcquireStarted = Effect.runSync(Deferred.make<void>());
+    const layer2 = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          seedEvents: eventsAfterCrash1,
+          ids: Array.from(
+            { length: 200 },
+            (_, i) => `018f6bd5-2f2a-7b1e-8f22-${String(i + 1).padStart(12, "0")}`,
+          ),
+          parts: [textStream("unused")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: () =>
+              Deferred.succeed(recoveryAcquireStarted, undefined).pipe(
+                Effect.andThen(Effect.never),
+              ),
+            release: () => Effect.void,
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const eventsAfterCrash2 = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        yield* Deferred.await(recoveryAcquireStarted);
+        const snap = yield* runtime.snapshot();
+        expect(snap.state.awaitingLease?.work._tag).toBe("Recovery");
+        expect(snap.state.awaitingLease?.requestId).toBe(2);
+        // consecutiveRecoveries is NOT incremented until the replacement run actually starts
+        expect(snap.state.commands.get(CMD_1)?.consecutiveRecoveries).toBeUndefined();
+        return Array.from(
+          yield* (yield* runtime.eventsAfter(SequenceNumber.make(0))).pipe(
+            Stream.take(snap.state.lastSeq),
+            Stream.runCollect,
+          ),
+        ).map((e) => e.event);
+      }),
+    ).pipe(Effect.provide(layer2), Effect.runPromise);
+
+    // Restart #2: hydrated state ALREADY has Recovery AwaitingLease(req2); must NOT cancel CMD_1!
+    const acquired3: Array<number> = [];
+    const released3: Array<EDALeaseReleaseInput> = [];
+    const layer3 = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          seedEvents: eventsAfterCrash2,
+          ids: Array.from(
+            { length: 200 },
+            (_, i) => `018f6bd5-2f2a-7b1e-8f23-${String(i + 1).padStart(12, "0")}`,
+          ),
+          parts: [textStream("survived double crash")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) => {
+              acquired3.push(ctx.requestId);
+              return Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(11),
+              });
+            },
+            release: (input) => {
+              released3.push(input);
+              return Effect.void;
+            },
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const { terminal, events } = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.blockOnCommand(CMD_1);
+        yield* waitUntil(Effect.sync(() => (released3.length >= 1 ? true : undefined)));
+        const snap = yield* runtime.snapshot();
+        const events = Array.from(
+          yield* (yield* runtime.eventsAfter(SequenceNumber.make(0))).pipe(
+            Stream.take(snap.state.lastSeq),
+            Stream.runCollect,
+          ),
+        );
+        return { terminal, events };
+      }),
+    ).pipe(Effect.provide(layer3), Effect.runPromise);
+
+    expect(acquired3).toEqual([2]);
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(events.some((e) => e.event.type === "CommandCancelled")).toBe(false);
+    // Exactly ONE RecoveryCompleted with continuation (incremented consecutiveRecoveries ONCE)
+    const continuations = events.filter(
+      (e) => e.event.type === "RecoveryCompleted" && e.event.payload.continuation !== undefined,
+    );
+    expect(continuations).toHaveLength(1);
+    expect(released3.map((r) => r.leaseToken)).toEqual([11]);
+  });
+
+  it("Sol #4: unread pending steer during interrupted inference reaches recovery fixed point and is consumed by replacement run", async () => {
+    const inferenceStarted = Effect.runSync(Deferred.make<void>());
+    const hangingStream = Stream.unwrap(
+      Deferred.succeed(inferenceStarted, undefined).pipe(Effect.as(Stream.never)),
+    );
+    const STEER_CMD = CommandId.make("018f6bd5-2f2a-7b1e-8f1b-000000000009");
+
+    const layer1 = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          parts: [hangingStream],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) =>
+              Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(20),
+              }),
+            release: () => Effect.void,
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const crashedWithSteer = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        yield* runtime.submit(submitCmd(CMD_1, "initial prompt"));
+        yield* Deferred.await(inferenceStarted);
+        yield* waitUntil(
+          runtime.snapshot().pipe(Effect.map((s) => (s.state.inferences.size > 0 ? s : undefined))),
+        );
+        // Submit steer while inference is open -> steer command completes leaving unread pendingSteer
+        const steerTerminal = yield* runtime.submitAndBlock(
+          new SubmitMessageCommand({
+            commandId: STEER_CMD,
+            disposition: "steer",
+            content: [Prompt.textPart({ text: "unread steer" })],
+          }),
+        );
+        expect(steerTerminal.event.type).toBe("CommandCompleted");
+        const snap = yield* runtime.snapshot();
+        expect(snap.state.commandQueues.pendingSteers).toHaveLength(1);
+        return Array.from(
+          yield* (yield* runtime.eventsAfter(SequenceNumber.make(0))).pipe(
+            Stream.take(snap.state.lastSeq),
+            Stream.runCollect,
+          ),
+        ).map((e) => e.event);
+      }),
+    ).pipe(Effect.provide(layer1), Effect.runPromise);
+
+    // Restart with leaseMiddleware -> MUST reach recovery fixed point cleanly (no die!)
+    const released2: Array<EDALeaseReleaseInput> = [];
+    const layer2 = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          seedEvents: crashedWithSteer,
+          ids: Array.from(
+            { length: 200 },
+            (_, i) => `018f6bd5-2f2a-7b1e-8f24-${String(i + 1).padStart(12, "0")}`,
+          ),
+          parts: [textStream("answered with steer")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) =>
+              Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(21),
+              }),
+            release: (input) => {
+              released2.push(input);
+              return Effect.void;
+            },
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const { terminal, snap } = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.blockOnCommand(CMD_1);
+        yield* waitUntil(Effect.sync(() => (released2.length >= 2 ? true : undefined)));
+        const snap = yield* runtime.snapshot();
+        return { terminal, snap };
+      }),
+    ).pipe(Effect.provide(layer2), Effect.runPromise);
+
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(snap.state.commandQueues.pendingSteers).toEqual([]);
+    expect(released2.map((r) => r.leaseToken)).toEqual([20, 21]);
+  });
+
+  it("Sol #5: Stale during Recovery continuation commits [RunLeaseCancelled(stale), RunLeaseAwaited(req+1)] and completes cleanly", async () => {
+    const inferenceStarted = Effect.runSync(Deferred.make<void>());
+    const hangingStream = Stream.unwrap(
+      Deferred.succeed(inferenceStarted, undefined).pipe(Effect.as(Stream.never)),
+    );
+
+    const layer1 = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          parts: [hangingStream],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) =>
+              Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(30),
+              }),
+            release: () => Effect.void,
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const crashedEvents = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        yield* runtime.submit(submitCmd(CMD_1, "stale on recovery"));
+        yield* Deferred.await(inferenceStarted);
+        const snap = yield* waitUntil(
+          runtime.snapshot().pipe(Effect.map((s) => (s.state.inferences.size > 0 ? s : undefined))),
+        );
+        return Array.from(
+          yield* (yield* runtime.eventsAfter(SequenceNumber.make(0))).pipe(
+            Stream.take(snap.state.lastSeq),
+            Stream.runCollect,
+          ),
+        ).map((e) => e.event);
+      }),
+    ).pipe(Effect.provide(layer1), Effect.runPromise);
+
+    const acquired: Array<number> = [];
+    const released: Array<EDALeaseReleaseInput> = [];
+    const layer2 = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          seedEvents: crashedEvents,
+          ids: Array.from(
+            { length: 200 },
+            (_, i) => `018f6bd5-2f2a-7b1e-8f25-${String(i + 1).padStart(12, "0")}`,
+          ),
+          parts: [textStream("recovered after stale")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquire: (ctx) => {
+              acquired.push(ctx.requestId);
+              if (ctx.requestId === 2) {
+                return Effect.succeed({ _tag: "Stale", requestId: ctx.requestId });
+              }
+              return Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(31),
+              });
+            },
+            release: (input) => {
+              released.push(input);
+              return Effect.void;
+            },
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const { terminal, events } = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.blockOnCommand(CMD_1);
+        yield* waitUntil(Effect.sync(() => (released.length >= 2 ? true : undefined)));
+        const snap = yield* runtime.snapshot();
+        const events = Array.from(
+          yield* (yield* runtime.eventsAfter(SequenceNumber.make(0))).pipe(
+            Stream.take(snap.state.lastSeq),
+            Stream.runCollect,
+          ),
+        );
+        return { terminal, events };
+      }),
+    ).pipe(Effect.provide(layer2), Effect.runPromise);
+
+    expect(acquired).toEqual([2, 3]);
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(
+      events.some(
+        (e) =>
+          e.event.type === "RunLeaseCancelled" &&
+          e.event.payload.requestId === 2 &&
+          e.event.payload.reason === "stale",
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.event.type === "RunLeaseAwaited" &&
+          e.event.payload.requestId === 3 &&
+          e.event.payload.work._tag === "Recovery",
+      ),
+    ).toBe(true);
+    expect(released.map((r) => r.leaseToken)).toEqual([30, 31]);
+  });
+
+  it("N1: falls back to scoped in-process retry timer on EDALeaseError when RunSchedulingWakeup is Unsupported", async () => {
+    let attempts = 0;
+    const released: Array<EDALeaseReleaseInput> = [];
+    const layer = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          clock: "live",
+          // Intentionally omit runSchedulingWakeupLayer -> uses RunSchedulingWakeup.Unsupported!
+          parts: [textStream("in-process fallback ok")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            retryDelayMs: 25,
+            acquire: (ctx) => {
+              attempts += 1;
+              if (ctx.requestId === 1) {
+                return Effect.fail(new EDALeaseError({ message: "transient coordinator error" }));
+              }
+              return Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(401),
+              });
+            },
+            release: (input) => {
+              released.push(input);
+              return Effect.void;
+            },
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const terminal = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.submitAndBlock(submitCmd(CMD_1, "fallback timer"));
+        yield* waitUntil(
+          Effect.sync(() => (released.length >= 1 ? true : undefined)),
+          1_000,
+        );
+        return terminal;
+      }),
+    ).pipe(Effect.provide(layer), Effect.runPromise);
+
+    expect(terminal.event.type).toBe("CommandCompleted");
+    expect(attempts).toBe(4);
+    expect(released.map((r) => r.leaseToken)).toEqual([401]);
+  });
+
+  it("N3: evaluates EDAPolicyMiddleware.wrapRunStart before acquire and commits [CommandStarted, CommandCancelled] + releases lease on late flip", async () => {
+    let policyDecision: "cancel" | "start" = "cancel";
+    const acquired: Array<CommandId> = [];
+    const released: Array<EDALeaseReleaseInput> = [];
+
+    const policyMiddleware = EDAPolicyMiddleware.make({
+      wrapRunStart: () =>
+        policyDecision === "cancel"
+          ? { _tag: "CancelCommand", reason: "policy-blocked" }
+          : { _tag: "StartRun" },
+    });
+
+    const leaseMiddleware = EDALeaseMiddleware.make({
+      acquire: (ctx) => {
+        acquired.push(ctx.commandId);
+        return Effect.succeed({ _tag: "Wait", requestId: ctx.requestId });
+      },
+      release: (input) => {
+        released.push(input);
+        return Effect.void;
+      },
+      cancelWaiter: () => Effect.void,
+    });
+
+    const layer = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          parts: [textStream("never")],
+          policyMiddleware: [policyMiddleware],
+          leaseMiddleware,
+        }),
+      ),
+    );
+
+    const events = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+
+        // 1. Preflight rejection BEFORE acquire(): never calls acquire() or enters AwaitingLease!
+        const preflightTerminal = yield* runtime.submitAndBlock(submitCmd(CMD_1, "blocked early"));
+        expect(preflightTerminal.event.type).toBe("CommandCancelled");
+        expect(acquired).toEqual([]);
+
+        // 2. Allow preflight -> enters AwaitingLease -> policy flips -> grantLease releases + commits [CommandStarted, CommandCancelled]
+        policyDecision = "start";
+        yield* runtime.submit(submitCmd(CMD_2, "blocked late"));
+        yield* waitUntil(
+          runtime
+            .snapshot()
+            .pipe(Effect.map((s) => (s.state.awaitingLease?.commandId === CMD_2 ? s : undefined))),
+        );
+        expect(acquired).toEqual([CMD_2]);
+
+        policyDecision = "cancel";
+        const lateGrant = yield* runtime.grantLease({
+          sessionId: SESSION_ID,
+          commandId: CMD_2,
+          requestId: LeaseRequestId.make(1),
+          leaseToken: LeaseToken.make(505),
+        });
+        expect(lateGrant).toEqual({ _tag: "Rejected", reason: "cancelled" });
+        const cmd2Terminal = yield* runtime.blockOnCommand(CMD_2);
+        expect(cmd2Terminal.event.type).toBe("CommandCancelled");
+
+        const snap = yield* runtime.snapshot();
+        return Array.from(
+          yield* (yield* runtime.eventsAfter(SequenceNumber.make(0))).pipe(
+            Stream.take(snap.state.lastSeq),
+            Stream.runCollect,
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layer), Effect.runPromise);
+
+    expect(released).toEqual([
+      {
+        sessionId: SESSION_ID,
+        leaseToken: 505,
+        commandId: CMD_2,
+        reason: "stale-unblock",
+      },
+    ]);
+    // Both CMD_1 (preflight) and CMD_2 (late flip) committed CommandStarted before CommandCancelled!
+    for (const cmdId of [CMD_1, CMD_2]) {
+      const startedIdx = events.findIndex(
+        (e) => e.event.type === "CommandStarted" && e.event.payload.commandId === cmdId,
+      );
+      const cancelledIdx = events.findIndex(
+        (e) => e.event.type === "CommandCancelled" && e.event.payload.commandId === cmdId,
+      );
+      expect(startedIdx).toBeGreaterThanOrEqual(0);
+      expect(cancelledIdx).toBeGreaterThan(startedIdx);
+    }
+  });
+
+  it("N4: times out hung acquire() into EDALeaseError and bounds repeated Stale with backoff + retry wakeup", async () => {
+    // Part A: hung acquire() converts into EDALeaseError after acquireTimeoutMs
+    let timeoutAttempts = 0;
+    const timeoutLayer = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          clock: "live",
+          parts: [textStream("timeout recovered")],
+          leaseMiddleware: EDALeaseMiddleware.make({
+            acquireTimeoutMs: 20,
+            retryDelayMs: 20,
+            acquire: (ctx) => {
+              timeoutAttempts += 1;
+              if (ctx.requestId === 1) {
+                return Effect.never;
+              }
+              return Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(601),
+              });
+            },
+            release: () => Effect.void,
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const timeoutTerminal = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        return yield* runtime.submitAndBlock(submitCmd(CMD_1, "hung acquire"));
+      }),
+    ).pipe(Effect.provide(timeoutLayer), Effect.runPromise);
+    expect(timeoutTerminal.event.type).toBe("CommandCompleted");
+    expect(timeoutAttempts).toBe(4); // 3 timed-out attempts on req1 + 1 granted on req2
+
+    // Part B: repeated Stale backs off and falls back to retry wakeup after staleBackoffMs cap
+    const staleReqs: Array<number> = [];
+    const wakeupCalls: Array<boolean> = [];
+    const staleLayer = EDARuntime.Live({ modelSelection }).pipe(
+      Layer.provideMerge(
+        makeEdaTestLayer({
+          sessionId: SESSION_ID,
+          clock: "live",
+          parts: [textStream("stale cap recovered")],
+          runSchedulingWakeupLayer: Layer.succeed(RunSchedulingWakeup, {
+            setPending: (pending) =>
+              Effect.sync(() => {
+                wakeupCalls.push(pending);
+              }),
+          }),
+          leaseMiddleware: EDALeaseMiddleware.make({
+            staleBackoffMs: [5, 10],
+            acquire: (ctx) => {
+              staleReqs.push(ctx.requestId);
+              // Return Stale for reqs 1, 2, 3 (exhausting 2 inline backoffs -> falls back to alarm),
+              // then grant req 5 (after alarm retry allocates fresh req)!
+              if (ctx.requestId <= 3) {
+                return Effect.succeed({ _tag: "Stale", requestId: ctx.requestId });
+              }
+              return Effect.succeed({
+                _tag: "Granted",
+                requestId: ctx.requestId,
+                leaseToken: LeaseToken.make(602),
+              });
+            },
+            release: () => Effect.void,
+            cancelWaiter: () => Effect.void,
+          }),
+        }),
+      ),
+    );
+
+    const staleTerminal = await Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        wakeupCalls.length = 0;
+        yield* runtime.submit(submitCmd(CMD_1, "repeated stale"));
+        const awaiting = yield* Effect.gen(function* () {
+          for (let i = 0; i < 200; i++) {
+            const snap = yield* runtime.snapshot();
+            if (snap.state.awaitingLease?.reason === "lease-acquire-retry") return snap;
+            yield* Effect.sleep("5 millis");
+          }
+          return yield* Effect.die(new Error("Timed out waiting for lease-acquire-retry"));
+        });
+        expect(awaiting.state.awaitingLease?.requestId).toBe(4);
+        expect(staleReqs).toEqual([1, 2, 3]);
+        expect(wakeupCalls).toContain(true);
+
+        const waiter = yield* Effect.forkChild(runtime.blockOnCommand(CMD_1));
+        yield* runtime.retryRunSchedulingDelivery();
+        return yield* Fiber.join(waiter);
+      }),
+    ).pipe(Effect.provide(staleLayer), Effect.runPromise);
+
+    expect(staleTerminal.event.type).toBe("CommandCompleted");
+    expect(staleReqs).toEqual([1, 2, 3, 5]);
+    expect(wakeupCalls.at(-1)).toBe(false);
   });
 });

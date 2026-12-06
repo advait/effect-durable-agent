@@ -2,67 +2,67 @@
   "semanticRevision": 3,
   "scenarios": {
     "queue-run-tools": {
-      "transcript": "1ffc020c31bea5684d6532ae8f6bf50a56539ec6465390aa20b7afbc78e7d8e4",
+      "transcript": "ced73e576c6fb3ddc7d6814ca021c1b83ee4a6e1c7c4b268e12605c4907bbe51",
       "prompt": "66ec533301f1c87d9c7dfeb9f77d2f584c37d2491b1c75bb4f6e1debe3880e34"
     },
     "legacy-committed-user": {
-      "transcript": "130be231b3aab5ef09c6670d00d0aefa465ac45559cd4757d936348ccd417102",
+      "transcript": "1b97e5b0d68cfc7fcc14e3f6b934c270c418799d123559f0c7fa08b90d06d3ed",
       "prompt": "217114261dca08c7e1f83485cb21117e6b687ce4f67badae355c4b27190090a5"
     },
     "steering": {
-      "transcript": "7fbad69ce056756de47d6e8edf7453d86d13160d0aaecf9cdf52cd4512d845c3",
+      "transcript": "ca9fb3a5725aefe7cf0e74fe2ff8a52bdec247241a97444a0d40909927f0415b",
       "prompt": "012a2d7b58e02dd21b937239d0a959bcc14ce4ddc3d57e6f1c3b0ee4d753349d"
     },
     "promote-pause-cancel": {
-      "transcript": "8f7c81b0b0d480fde5814427ae25cbd296f344826d19d54fd6ba7b13454aa1fc",
+      "transcript": "8947150c81b7c97cd4a525330f07db2e607f56a71896055b3e16ee44ffd51bd8",
       "prompt": "150803f2938f57d1a1cab44b73298af63b4529b8e1919a2a9f29ff0e7d290e0c"
     },
     "partial-failure-empty-success-import": {
-      "transcript": "f9a87e829f7de5b9176fa54fdca82539c805ff77b62599061c540caaae0f1f71",
+      "transcript": "2456e1225e743aed487369e0a5179f9b7af49c92312f250d175dbcb84d435b35",
       "prompt": "0b93fc1e91e7ed8c8c11edcb7790542396cc3f05f1dcc84bb098d70d20ff930b"
     },
     "rejected-tool-repeated-terminals": {
-      "transcript": "1ec22623109c63d919d186c0685c845b879053210580c0a9f382f3a7569f2ddc",
+      "transcript": "bb802accfdb3c207e5bba6067619c43a289798fa6d31dbe00c24486974a6e08e",
       "prompt": "5def8ed2fc5a5606ce51ef087536fd0aecbebc0c269f9dbc16d2232d1d2faa8a"
     },
     "recovery-continuation": {
-      "transcript": "9ddd75e3f424199431df7e16b4aebfb802418e9ff506f751207e583a1ab727e3",
+      "transcript": "35fd8e49dc28d65ee81a54c8127e38c0b525a6e8e0dd233a7f7e8726461b5c0d",
       "prompt": "de8ec272d04a4787f087352988df6b68114332e0135499ea65388a4b6223b577"
     },
     "mid-run-compaction": {
-      "transcript": "9a11d162cec9ad4d7b5428678b8cb7cf9523e7f59cf82fc881c9cc221339de0c",
+      "transcript": "573462d3a8195a6f0ee2df964bd87f2f667fd0d6054ba0cacf1de3d6fa4ef721",
       "prompt": "edfdaca9a225b1bf7a9b7583bfdd027770282053794ad087b831412be33e26a0"
     },
     "replacement-message-id": {
-      "transcript": "67b0b5f770120ae6652d956f78aa7362a6d1dc6cd469f016a0ea1a1edfbf8fbb",
+      "transcript": "bb9aaf9bc4ca6ba2d1c8107d734750dc624029920eee836af8c6a03309e87131",
       "prompt": "ada9749cfd8f066e491210442e7b002d2a63e1923b5a884d817124dd4a63729f"
     },
     "host-decorations": {
-      "transcript": "686aae91f7632c8a546c7bccdc065f92f83189b649455d5eaaa423285e4e434a",
+      "transcript": "2cdd513f1b9441107f9228852c1216e0246298d6e10a837861ea440a837fcbf4",
       "prompt": "47a7fc59d15f05b189c4bc0acdb5a258916cafdcc49a53bf3ebe733e50930b86"
     },
     "events-without-transcript-meaning": {
-      "transcript": "956ffbafc9476d549f08a65758b860a8208612f29cf998611575c1ae277b37c2",
+      "transcript": "6f09d4464b17aa448a1a49640bd013083868037bee7a0116a9bf3a525aec8da5",
       "prompt": "c4194aa1182ad204e069aca706893eb82e6823a694435b44b09a534e4ac2070c"
     },
     "legacy-attempts": {
-      "transcript": "516fe4cfcc540892114bcb0f7eca9fb2ed208bdbb52248c2aaf1334d54355417",
+      "transcript": "0d183159b2843966273feb6ad4c4282b4f5832871688294510f93a33e3a139f3",
       "prompt": "72cb0698732bd7a2148f767dd03f0fcb905ad18d10cf918fc86c88ec4ef2e9b2"
     },
     "failed-interrupt-repeated-compaction-completion": {
-      "transcript": "83114dff33339c638106ea5e893a0271a8803a8ee3fc7d99353cbd8cc7f6b16c",
+      "transcript": "de14c5f87c2d1a72c518aac1dd67af809dab4ab8b8557d97dfce427f2f72c3c0",
       "prompt": "8b7fb2ee6c7d1497a79337d55090fe5bf8ce18333e94303e2b2a6d4ec554479b"
     },
     "one-turn-consumes-several": {
-      "transcript": "93b9038f6372ab1f12cb7a2796692e1121d3b0bddbbefcc6a39fbaab762eb09b",
+      "transcript": "fe154e2b2aa1a51faf4f1f110ed4c61a3a27bb05b2f9ac6f88622e714f18ea89",
       "prompt": "19aaf3cefc371d4e4a50d7316dd6a91b1d29e4afadc402865ab6acd0bb2eb148"
     },
     "one-turn-consumes-several-submitted": {
-      "transcript": "250cf147f48a807adc5c524aedc616b53b8758a79f59fb019cab8d21eec75912",
+      "transcript": "96d588a9771524c6d0467c5e186f1f48ee7a9ffeb50cf432ee3ad770d44cd9c8",
       "prompt": "1a448db488567d1c2c507a98401812915b1d45d873b9b50c4d813656b2efa644"
     },
     "decider-marker": {
-      "transcript": "cba569daed1bf8c0c90441f7f9ced1a7fa43418e433448ee84cd1ca718d199ea",
+      "transcript": "82625c087bacca97c0d67886d277ca88f9f79c8ba59b2e2bfe91524d863e9c81",
       "prompt": "3ce8e2b12b779b4fd9ffab31d483f0fa7df99df06675b9712ac2aae8a3060a61"
     }
   }

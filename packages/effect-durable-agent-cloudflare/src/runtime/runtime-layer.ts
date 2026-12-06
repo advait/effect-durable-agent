@@ -56,6 +56,8 @@ export interface EDADurableObjectRuntimeLayerOptions extends EDAMiddlewareOption
   readonly keepAlive?: DurableObjectKeepAlive;
   /** Maximum consecutive startup recoveries without forward progress before failing a command terminally. Defaults to `5`. */
   readonly maxConsecutiveRecoveries?: number;
+  /** Defer startup reconciliation of hydrated `AwaitingLease` records so `grantLease` wakes need zero `acquire` RPCs. */
+  readonly deferStartupLeaseReconcile?: boolean;
   readonly modelResolverLayer: Layer.Layer<ModelResolver>;
   readonly promptProjectorLayer?: Layer.Layer<EDAPromptProjector>;
   readonly runSchedulerLayer?: Layer.Layer<RunScheduler>;
@@ -84,6 +86,7 @@ export const makeEDADurableObjectRuntimeLayer = ({
   compactionPolicyLayer,
   keepAlive,
   maxConsecutiveRecoveries,
+  deferStartupLeaseReconcile,
   modelResolverLayer,
   promptProjectorLayer,
   reducers,
@@ -112,6 +115,7 @@ export const makeEDADurableObjectRuntimeLayer = ({
     compactionPolicyLayer,
     keepAliveLayer,
     maxConsecutiveRecoveries,
+    deferStartupLeaseReconcile,
     modelResolverLayer,
     promptProjectorLayer,
     runSchedulerLayer,
