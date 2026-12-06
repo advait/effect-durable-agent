@@ -30,7 +30,6 @@ import {
   EventNamespace,
   EventType,
   commandAdmittedEventType,
-  effectDurableAgentNamespace,
   contextRebasedEventType,
   summaryCreatedEventType,
 } from "../types/events";
@@ -184,11 +183,6 @@ export interface EDASessionStoreShape {
   /** Replay committed durable events with `seq > afterSeq`. */
   readonly eventsAfter: (
     afterSeq: SequenceNumber,
-  ) => Stream.Stream<CommittedDurableEvent, EDASessionStoreError>;
-  /** Replay only the framework facts needed to recover data absent from a legacy checkpoint. */
-  readonly frameworkEventsThrough?: (
-    throughSeq: SequenceNumber,
-    types: ReadonlyArray<string>,
   ) => Stream.Stream<CommittedDurableEvent, EDASessionStoreError>;
   /** Load committed durable events by exact sequence number for checkpoint pointer hydration. */
   readonly loadCommittedEventsBySeq: (
@@ -435,19 +429,6 @@ const makeInMemoryStore = (
       Stream.fromIterableEffect(
         Ref.get(data).pipe(
           Effect.map(({ committed }) => committed.filter((entry) => entry.position.seq > afterSeq)),
-        ),
-      ),
-    frameworkEventsThrough: (throughSeq, types) =>
-      Stream.fromIterableEffect(
-        Ref.get(data).pipe(
-          Effect.map(({ committed }) =>
-            committed.filter(
-              (e) =>
-                e.position.seq <= throughSeq &&
-                e.event.namespace === effectDurableAgentNamespace &&
-                types.includes(e.event.type),
-            ),
-          ),
         ),
       ),
     loadCommittedEventsBySeq: (seqs) =>

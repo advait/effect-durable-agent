@@ -239,4 +239,35 @@ describe("policy middleware", () => {
     expect(seenInputCount).toBe(1);
     expect(continuationCalls).toBe(1);
   });
+
+  it("does not strand a completed turn when dispatch returns CancelDispatch for a non-pending command", async () => {
+    let cancelActive = false;
+    const layer = makeEdaTestLayer({
+      sessionId,
+      parts: finish,
+      policyMiddleware: [
+        {
+          wrapDispatch: (_ctx, next) =>
+            cancelActive
+              ? {
+                  _tag: "CancelDispatch",
+                  commandId: CommandId.make(COMMAND_ID),
+                  reason: "already running",
+                }
+              : next(),
+          wrapRunStart: (_ctx, next) => {
+            cancelActive = true;
+            return next();
+          },
+        },
+      ],
+    });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const runtime = yield* EDARuntime;
+        const terminal = yield* runtime.submitAndBlock(command);
+        expect(terminal.event.type).toBe("CommandCompleted");
+      }).pipe(Effect.provide(EDARuntime.Live({ modelSelection }).pipe(Layer.provide(layer)))),
+    );
+  });
 });
