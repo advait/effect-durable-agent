@@ -28,6 +28,8 @@ export {
 } from "./services/tool-registry";
 export {
   EDAInferenceMiddleware,
+  EDALeaseError,
+  EDALeaseMiddleware,
   EDAPolicyMiddleware,
   type EDADispatchDecision,
   type EDAInferenceContext,
@@ -35,6 +37,12 @@ export {
   type EDAInferenceAttemptTransform,
   type EDAInferenceStream,
   type EDAInferenceTransform,
+  type EDALeaseAcquireContext,
+  type EDALeaseAcquireResult,
+  type EDALeaseCancelWaiterInput,
+  type EDALeaseGrantInput,
+  type EDALeaseGrantResult,
+  type EDALeaseReleaseInput,
   type EDAMiddlewareContext,
   type EDAMiddlewareOptions,
   type EDARunStartContext,

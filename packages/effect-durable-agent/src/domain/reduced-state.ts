@@ -1,5 +1,9 @@
 import { ReducedStateSchema } from "./reduced-state-schema";
-import { RunSchedulingRequest, RunSchedulingRequestRecord } from "./run-scheduling";
+import {
+  AwaitingLeaseRecord,
+  RunSchedulingRequest,
+  RunSchedulingRequestRecord,
+} from "./run-scheduling";
 import { interpretLegacyAttemptForReduction } from "../types/events/durable";
 import * as Schema from "effect/Schema";
 import type * as Prompt from "effect/ai/Prompt";
@@ -10,6 +14,8 @@ import { assertNever } from "./assert-never";
 import { deriveCommandQueues, emptyCommandQueues } from "./command-queues";
 import {
   InferenceId,
+  LeaseRequestId,
+  LeaseToken,
   CommandId,
   CompactionId,
   ContextVersion,
@@ -50,6 +56,8 @@ import {
   runSchedulingDeliveredEventType,
   runSchedulingInvalidatedEventType,
   runSchedulingGrantedEventType,
+  runLeaseAwaitedEventType,
+  runLeaseCancelledEventType,
   sessionConfiguredEventType,
   deciderAcceptedEventType,
   stopTurnAppliedEventType,
@@ -135,6 +143,8 @@ export interface RunRecord extends LifecycleTiming {
   readonly startedSeq: SequenceNumber;
   readonly trace: EDARunTrace;
   readonly terminal?: RunTerminal;
+  readonly leaseToken?: LeaseToken;
+  readonly leaseRequestId?: LeaseRequestId;
 }
 
 /** Terminal turn state folded from turn lifecycle events. */
@@ -396,7 +406,7 @@ export const initialReducedState: ReducedState = {
 export const frameworkReducedStateReducerName = "_eda.framework.reduced-state";
 
 /** Schema version for the framework-owned `ReducedState` checkpoint payload. */
-export const frameworkReducedStateReducerSchemaVersion = 9;
+export const frameworkReducedStateReducerSchemaVersion = 10;
 
 /** JSON payload stored for the framework-owned reduced-state reducer checkpoint. */
 export type ReducedStateCheckpointCommandRecord = Omit<CommandRecord, "command">;
@@ -437,6 +447,8 @@ export interface ReducedStateCheckpointToolCallRecord extends Omit<
 
 export interface ReducedStateCheckpointPayload {
   readonly runSchedulingRequest?: RunSchedulingRequestRecord;
+  readonly awaitingLease?: AwaitingLeaseRecord;
+  readonly lastLeaseRequestId?: LeaseRequestId;
   readonly modelSelection?: ModelSelectionPayload;
   readonly lastSeq: SequenceNumber;
   readonly commands: ReadonlyArray<readonly [CommandId, ReducedStateCheckpointCommandRecord]>;
@@ -460,6 +472,10 @@ export const encodeReducedStateCheckpoint = (
   ...(state.runSchedulingRequest === undefined
     ? {}
     : { runSchedulingRequest: state.runSchedulingRequest }),
+  ...(state.awaitingLease === undefined ? {} : { awaitingLease: state.awaitingLease }),
+  ...(state.lastLeaseRequestId === undefined
+    ? {}
+    : { lastLeaseRequestId: state.lastLeaseRequestId }),
   ...(state.modelSelection === undefined ? {} : { modelSelection: state.modelSelection }),
   commands: Array.from(state.commands.entries()).map(([commandId, record]) => [
     commandId,
@@ -521,6 +537,14 @@ export const decodeReducedStateCheckpoint = (
   const commands = decodeCheckpointCommandRecords(checkpoint.commands ?? [], eventsBySeq);
   const runs = new Map(checkpoint.runs ?? []);
   const messages = decodeCheckpointMessageRecords(checkpoint.messages ?? [], eventsBySeq);
+  const awaitingLease =
+    checkpoint.awaitingLease === undefined
+      ? undefined
+      : Schema.decodeUnknownSync(AwaitingLeaseRecord)(checkpoint.awaitingLease);
+  const lastLeaseRequestId =
+    checkpoint.lastLeaseRequestId === undefined
+      ? undefined
+      : Schema.decodeUnknownSync(LeaseRequestId)(checkpoint.lastLeaseRequestId);
   return {
     lastSeq: SequenceNumber.make(Number(checkpoint.lastSeq ?? 0)),
     ...(checkpoint.runSchedulingRequest === undefined
@@ -530,6 +554,8 @@ export const decodeReducedStateCheckpoint = (
             checkpoint.runSchedulingRequest,
           ),
         }),
+    ...(awaitingLease === undefined ? {} : { awaitingLease }),
+    ...(lastLeaseRequestId === undefined ? {} : { lastLeaseRequestId }),
     ...(checkpoint.modelSelection === undefined
       ? {}
       : { modelSelection: checkpoint.modelSelection }),
@@ -544,7 +570,12 @@ export const decodeReducedStateCheckpoint = (
     compactions: new Map(checkpoint.compactions ?? []),
     context: checkpoint.context ?? { version: ContextVersion.make(0) },
     tokenConsumption: decodeTokenConsumptionState(checkpoint.tokenConsumption),
-    commandQueues: deriveCommandQueues({ commands, runs, messages }),
+    commandQueues: deriveCommandQueues({
+      commands,
+      runs,
+      messages,
+      ...(awaitingLease === undefined ? {} : { awaitingLease }),
+    }),
   };
 };
 
@@ -804,6 +835,8 @@ export const foldFrameworkBatch = (
   }
   let lastSeq = state.lastSeq;
   let runSchedulingRequest = state.runSchedulingRequest;
+  let awaitingLease = state.awaitingLease;
+  let lastLeaseRequestId = state.lastLeaseRequestId;
   let modelSelection = state.modelSelection;
   const commands = new BatchMap(state.commands);
   const runs = new BatchMap(state.runs);
@@ -855,6 +888,39 @@ export const foldFrameworkBatch = (
         if (runSchedulingRequest?.requestId === event.payload.requestId)
           runSchedulingRequest = undefined;
         break;
+      case runLeaseAwaitedEventType: {
+        const { commandId, requestId, work, reason, details } = event.payload;
+        awaitingLease = Schema.decodeUnknownSync(AwaitingLeaseRecord)({
+          commandId,
+          requestId,
+          work,
+          awaitedSeq: seq,
+          awaitedAtMs: Number.isFinite(eventCreatedAtMs) ? eventCreatedAtMs : 0,
+          ...(reason === undefined ? {} : { reason }),
+          ...(details === undefined ? {} : { details }),
+        });
+        lastLeaseRequestId =
+          lastLeaseRequestId === undefined
+            ? requestId
+            : LeaseRequestId.make(Math.max(lastLeaseRequestId, requestId));
+        queueMessagesDirty = true;
+        break;
+      }
+      case runLeaseCancelledEventType: {
+        const { commandId, requestId } = event.payload;
+        lastLeaseRequestId =
+          lastLeaseRequestId === undefined
+            ? requestId
+            : LeaseRequestId.make(Math.max(lastLeaseRequestId, requestId));
+        if (
+          awaitingLease !== undefined &&
+          (awaitingLease.requestId === requestId || awaitingLease.commandId === commandId)
+        ) {
+          awaitingLease = undefined;
+          queueMessagesDirty = true;
+        }
+        break;
+      }
       case commandAdmittedEventType: {
         const { command } = event.payload;
         const commandId = requireAdmittedCommandId(command);
@@ -885,7 +951,9 @@ export const foldFrameworkBatch = (
           undefined,
           runSchedulingRequest?.work._tag === "Recovery"
             ? runSchedulingRequest.work.interruptedRunId
-            : undefined,
+            : awaitingLease?.work._tag === "Recovery"
+              ? awaitingLease.work.interruptedRunId
+              : undefined,
         );
         break;
       }
@@ -903,7 +971,9 @@ export const foldFrameworkBatch = (
           undefined,
           runSchedulingRequest?.work._tag === "Recovery"
             ? runSchedulingRequest.work.interruptedRunId
-            : undefined,
+            : awaitingLease?.work._tag === "Recovery"
+              ? awaitingLease.work.interruptedRunId
+              : undefined,
         );
         break;
       }
@@ -916,8 +986,22 @@ export const foldFrameworkBatch = (
         break;
       }
       case runStartedEventType: {
-        const { runId, commandIds, trace } = event.payload;
+        const { runId, commandIds, trace, leaseToken, leaseRequestId } = event.payload;
         modelSelection ??= event.payload.modelSelection;
+        if (leaseRequestId !== undefined) {
+          lastLeaseRequestId =
+            lastLeaseRequestId === undefined
+              ? leaseRequestId
+              : LeaseRequestId.make(Math.max(lastLeaseRequestId, leaseRequestId));
+        }
+        if (
+          awaitingLease !== undefined &&
+          (awaitingLease.requestId === leaseRequestId ||
+            commandIds.includes(awaitingLease.commandId))
+        ) {
+          awaitingLease = undefined;
+          queueMessagesDirty = true;
+        }
         const terminal = runs.get(runId)?.terminal;
         runs.set(runId, {
           runId,
@@ -927,6 +1011,8 @@ export const foldFrameworkBatch = (
           trace,
           modelSelection: event.payload.modelSelection,
           ...(terminal === undefined ? {} : { terminal }),
+          ...(leaseToken === undefined ? {} : { leaseToken }),
+          ...(leaseRequestId === undefined ? {} : { leaseRequestId }),
         });
         break;
       }
@@ -1474,7 +1560,9 @@ export const foldFrameworkBatch = (
             continuation.replacementRunId,
             runSchedulingRequest?.work._tag === "Recovery"
               ? runSchedulingRequest.work.interruptedRunId
-              : undefined,
+              : awaitingLease?.work._tag === "Recovery"
+                ? awaitingLease.work.interruptedRunId
+                : undefined,
           );
         }
         break;
@@ -1495,7 +1583,10 @@ export const foldFrameworkBatch = (
   }
 
   const queuesDirty =
-    commands.value !== state.commands || runs.value !== state.runs || queueMessagesDirty;
+    commands.value !== state.commands ||
+    runs.value !== state.runs ||
+    awaitingLease !== state.awaitingLease ||
+    queueMessagesDirty;
   const commandQueues =
     options?.skipCommandQueues || !queuesDirty
       ? state.commandQueues
@@ -1503,6 +1594,7 @@ export const foldFrameworkBatch = (
           commands: commands.value,
           runs: runs.value,
           messages: messages.value,
+          ...(awaitingLease === undefined ? {} : { awaitingLease }),
         });
   const next: ReducedState = {
     lastSeq,
@@ -1519,6 +1611,8 @@ export const foldFrameworkBatch = (
     tokenConsumption,
     commandQueues,
     ...(runSchedulingRequest === undefined ? {} : { runSchedulingRequest }),
+    ...(awaitingLease === undefined ? {} : { awaitingLease }),
+    ...(lastLeaseRequestId === undefined ? {} : { lastLeaseRequestId }),
     ...(modelSelection === undefined ? {} : { modelSelection }),
   };
   return { state: next, queuesDirty };
@@ -1857,7 +1951,8 @@ export const classifyRecoverableWork = (state: ReducedState): RecoverableWork =>
     (command) =>
       command.startedSeq !== undefined &&
       command.terminal === undefined &&
-      command.commandId !== state.runSchedulingRequest?.work.commandId,
+      command.commandId !== state.runSchedulingRequest?.work.commandId &&
+      command.commandId !== state.awaitingLease?.work.commandId,
   );
   const activeRuns = Array.from(state.runs.values()).filter((run) => run.terminal === undefined);
   const activeTurns = Array.from(state.turns.values()).filter(

@@ -3,6 +3,11 @@ export { hydrateSessionState, buildReducerCheckpointSnapshot } from "./session-h
 import {
   Middleware,
   decorate,
+  type EDALeaseAcquireContext,
+  type EDALeaseCancelWaiterInput,
+  type EDALeaseGrantInput,
+  type EDALeaseGrantResult,
+  type EDALeaseReleaseInput,
   type EDARunStartDecision,
   type EDATurnContinuation,
 } from "./middleware";
@@ -18,6 +23,7 @@ import { durableEventEnvelope } from "../types/events/durable";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -25,6 +31,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -73,6 +80,8 @@ import {
 } from "../types/commands";
 import {
   CommandId,
+  LeaseRequestId,
+  LeaseToken,
   MessageId,
   Position,
   RunId,
@@ -122,6 +131,7 @@ import {
   planWaitingRunInterruption,
   runGrantability,
   runSchedulingInputMessageIds,
+  waitingLeaseControl,
   waitingRunControl,
   type RunGrantResult,
   type RunSchedulingWork,
@@ -252,6 +262,8 @@ export const SessionNoRunnableReason = Schema.Literals([
   "active-command",
   "no-pending-command",
   "awaiting-run-authorization",
+  "acquiring-lease",
+  "awaiting-lease",
 ]);
 export type SessionNoRunnableReason = typeof SessionNoRunnableReason.Type;
 
@@ -344,6 +356,11 @@ export interface SessionStateShape extends SessionEventSink {
     command: GrantRunCommand,
     input: SessionRunInput,
   ) => Effect.Effect<RunGrantResult, SessionStateError>;
+  /** Trusted coordinator lease-grant (`unblock`) entrypoint with atomic CAS revalidation. */
+  readonly grantLease: (
+    grant: EDALeaseGrantInput,
+    input: SessionRunInput,
+  ) => Effect.Effect<EDALeaseGrantResult, SessionStateError>;
   /** Host alarm callback for strict, at-least-once delivery of the current persisted request. */
   readonly retryRunSchedulingDelivery: () => Effect.Effect<void, EDASessionStoreError>;
   /** Commit session-initial context, such as app-owned system prompt, before command work starts. */
@@ -485,7 +502,9 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
   const schedulingWakeup = yield* RunSchedulingWakeup;
   const reducerRegistry = yield* EDAReducerRegistry;
   const sinkRegistry = yield* EDASinkRegistry;
-  const policies = (yield* Middleware).policyMiddleware ?? [];
+  const middlewareConfig = yield* Middleware;
+  const policies = middlewareConfig.policyMiddleware ?? [];
+  const leaseMiddleware = middlewareConfig.leaseMiddleware;
   const dispatchHooks = policies.flatMap((p) => p.wrapDispatch ?? []);
   const startHooks = policies.flatMap((p) => p.wrapRunStart ?? []);
   const continuationHooks = policies.flatMap((p) => p.wrapTurnContinuation ?? []);
@@ -511,10 +530,12 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
       },
     }),
   );
-  yield* schedulingWakeup.setPending(
-    hydrated.state.runSchedulingRequest !== undefined &&
-      hydrated.state.runSchedulingRequest.deliveredSeq === undefined,
-  );
+  if (leaseMiddleware === undefined || hydrated.state.runSchedulingRequest !== undefined) {
+    yield* schedulingWakeup.setPending(
+      hydrated.state.runSchedulingRequest !== undefined &&
+        hydrated.state.runSchedulingRequest.deliveredSeq === undefined,
+    );
+  }
   const startupRecoveryCheckpointSeq =
     hydrated.appCheckpointSeq === undefined
       ? hydrated.frameworkCheckpointSeq
@@ -557,6 +578,24 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
   // pending snapshots is intentional; replay from the durable event log repairs gaps.
   const reducerCheckpointSnapshots = yield* Queue.sliding<ReducerCheckpointSnapshot>(1);
   const executionState = yield* Ref.make<ExecutionState>({ _tag: "Idle" });
+  interface AcquiringLeaseState {
+    readonly commandId: CommandId;
+    readonly requestId: LeaseRequestId;
+    readonly work: RunSchedulingWork;
+    readonly command: EDACommand;
+    readonly modelSelection: ModelSelectionPayload;
+    readonly maxToolCallsPerRun?: NonNegativeInt;
+    readonly inputMessageIds: ReadonlyArray<MessageId>;
+    readonly admissionTrace?: DispatchCommandCandidate["admissionTrace"];
+  }
+  const acquiringLease = yield* Ref.make<AcquiringLeaseState | undefined>(undefined);
+  const leaseRetryWakeupPending = yield* Ref.make(false);
+  let lastAllocatedLeaseRequestId = hydrated.state.lastLeaseRequestId ?? 0;
+  const allocateLeaseRequestId = (reducedState: ReducedState): LeaseRequestId => {
+    const next = Math.max(lastAllocatedLeaseRequestId, reducedState.lastLeaseRequestId ?? 0) + 1;
+    lastAllocatedLeaseRequestId = next;
+    return LeaseRequestId.make(next);
+  };
   const startupRecoveryCheckpointRequested = yield* Ref.make(false);
   const fatalCause = yield* Ref.make<Cause.Cause<EDASessionStoreError> | undefined>(undefined);
   const fatalInvariantViolation = yield* Ref.make<string | undefined>(undefined);
@@ -1135,6 +1174,7 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     registry,
     sessionAtoms,
     grantRun: (command, input) => grantRun(command, input),
+    grantLease: (grant, input) => grantLease(grant, input),
     retryRunSchedulingDelivery: () => retryRunSchedulingDelivery(),
     initialize,
     submitBatch,
@@ -1242,15 +1282,84 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
       return yield* appendDurable(event);
     });
 
+  const leaseRetrySchedule = Schedule.jittered(Schedule.exponential(Duration.millis(50))).pipe(
+    Schedule.while(({ attempt }) => attempt <= 2),
+  );
+
+  const releaseLeaseBestEffort = (input: EDALeaseReleaseInput) =>
+    Effect.gen(function* () {
+      if (leaseMiddleware === undefined) return;
+      const result = yield* Effect.result(
+        keepAlive.withActiveWork(
+          `lease-release:${input.leaseToken}`,
+          Effect.suspend(() => leaseMiddleware.release(input)).pipe(
+            Effect.retry({
+              schedule: leaseRetrySchedule,
+              while: (error) => error._tag === "EDALeaseError",
+            }),
+          ),
+        ),
+      );
+      if (Result.isFailure(result)) {
+        yield* Effect.logWarning("EDA lease release failed (durable sink provides backup)", {
+          sessionId: input.sessionId,
+          leaseToken: input.leaseToken,
+          reason: input.reason,
+          error: result.failure.message,
+        });
+      }
+    });
+
+  const cancelWaiterBestEffort = (input: EDALeaseCancelWaiterInput) =>
+    Effect.gen(function* () {
+      if (leaseMiddleware === undefined) return;
+      const result = yield* Effect.result(
+        keepAlive.withActiveWork(
+          `lease-cancel:${input.requestId}`,
+          Effect.suspend(() => leaseMiddleware.cancelWaiter(input)).pipe(
+            Effect.retry({
+              schedule: leaseRetrySchedule,
+              while: (error) => error._tag === "EDALeaseError",
+            }),
+          ),
+        ),
+      );
+      if (Result.isFailure(result)) {
+        yield* Effect.logWarning("EDA lease cancelWaiter failed", {
+          sessionId: input.sessionId,
+          requestId: input.requestId,
+          error: result.failure.message,
+        });
+      }
+    });
+
+  const releaseRunLeaseIfHeld = (
+    leaseToken: LeaseToken | undefined,
+    runId: RunId,
+    reason: string,
+    commandId?: CommandId,
+  ) =>
+    leaseToken === undefined
+      ? Effect.void
+      : releaseLeaseBestEffort({
+          sessionId: sessionContext.sessionId,
+          leaseToken,
+          runId,
+          ...(commandId === undefined ? {} : { commandId }),
+          reason,
+        });
+
   const completeRunAndCommand = (
     commandId: CommandId,
     runId: RunId,
     extraEvents: ReadonlyArray<DurableEventEnvelope> = [],
   ) =>
     Effect.gen(function* () {
+      const leaseToken = (yield* currentReduced()).runs.get(runId)?.leaseToken;
       const runCompleted = yield* events.runCompleted({ runId });
       const commandCompleted = yield* events.commandCompleted({ commandId });
       const committed = yield* appendDurableBatch([...extraEvents, runCompleted, commandCompleted]);
+      yield* releaseRunLeaseIfHeld(leaseToken, runId, "run-completed", commandId);
       return SessionCommandCompleted.make({ committed: committed.at(-1)! });
     });
 
@@ -1261,9 +1370,10 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     extraEvents: ReadonlyArray<DurableEventEnvelope> = [],
   ) =>
     Effect.gen(function* () {
+      const current = yield* currentReduced();
+      const leaseToken = current.runs.get(runId)?.leaseToken;
       const runFailed = yield* events.runFailed({ runId, error });
       const commandFailed = yield* events.commandFailed({ commandId, error });
-      const current = yield* currentReduced();
       const failurePlan = planRunFailure(current);
       const resumeEvents: Array<DurableEventEnvelope> = [];
       if (failurePlan.messageIdsToResume.length > 0) {
@@ -1283,6 +1393,7 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
         commandFailed,
         ...resumeEvents,
       ]);
+      yield* releaseRunLeaseIfHeld(leaseToken, runId, "run-failed", commandId);
       return SessionCommandFailed.make({ committed: committed.at(-1)! });
     });
 
@@ -1300,7 +1411,9 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     reason: string,
   ) =>
     Effect.gen(function* () {
-      const failurePlan = planRunFailure(yield* currentReduced());
+      const current = yield* currentReduced();
+      const leaseToken = current.runs.get(active.runId)?.leaseToken;
+      const failurePlan = planRunFailure(current);
       const runFailed = yield* events.runFailed({
         runId: active.runId,
         error: interruptionFailure("run", reason, { runId: active.runId }),
@@ -1321,6 +1434,7 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
               }),
             ];
       const committed = yield* appendDurableBatch([runFailed, commandCancelled, ...resume]);
+      yield* releaseRunLeaseIfHeld(leaseToken, active.runId, "run-interrupted", active.commandId);
       return SessionCommandCancelled.make({ committed: committed.at(-1)! });
     });
 
@@ -1380,9 +1494,11 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     reason: string,
   ) =>
     Effect.gen(function* () {
+      const leaseToken = (yield* currentReduced()).runs.get(active.runId)?.leaseToken;
       yield* appendDurableBatch(
         yield* userInterruptionEvents(active, interruptionCommandId, reason),
       );
+      yield* releaseRunLeaseIfHeld(leaseToken, active.runId, "run-interrupted", active.commandId);
     });
 
   const startRunTrace = Effect.fn(function* (input: {
@@ -1515,7 +1631,10 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
 
   const reconcileSchedulingWakeup = Effect.fnUntraced(function* () {
     const request = (yield* currentReduced()).runSchedulingRequest;
-    yield* schedulingWakeup.setPending(request !== undefined && request.deliveredSeq === undefined);
+    const leaseRetry = yield* Ref.get(leaseRetryWakeupPending);
+    yield* schedulingWakeup.setPending(
+      (request !== undefined && request.deliveredSeq === undefined) || leaseRetry,
+    );
   });
 
   const retryRunSchedulingDelivery = Effect.fnUntraced(function* () {
@@ -1523,6 +1642,39 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     // delivery itself when it finishes. Waiting here would hold the host's alarm handler, and
     // with it the keep-alive re-arm and transcript maintenance, until then.
     if (yield* Ref.get(recoveringInBackground)) return;
+    const leaseRetryAwaited = yield* controlGate.withPermits(1)(
+      Effect.gen(function* () {
+        if (!(yield* Ref.get(leaseRetryWakeupPending))) return undefined;
+        const current = yield* currentReduced();
+        yield* Ref.set(leaseRetryWakeupPending, false);
+        const awaiting = current.awaitingLease;
+        if (awaiting === undefined || awaiting.reason !== "lease-acquire-retry") {
+          yield* reconcileSchedulingWakeup();
+          return undefined;
+        }
+        const cancelled = yield* events.runLeaseCancelled({
+          commandId: awaiting.commandId,
+          requestId: awaiting.requestId,
+          reason: "lease-acquire-retry",
+        });
+        yield* appendDurable(cancelled);
+        yield* reconcileSchedulingWakeup();
+        return awaiting;
+      }),
+    );
+    if (leaseRetryAwaited !== undefined) {
+      if (leaseRetryAwaited.work._tag === "Recovery") {
+        const current = yield* currentReduced();
+        const predecessor = current.runs.get(leaseRetryAwaited.work.interruptedRunId);
+        const fallbackSelection = predecessor?.modelSelection ??
+          current.modelSelection ?? { provider: "unknown", modelId: "unknown" };
+        yield* startLeaseAcquisitionForRecovery(leaseRetryAwaited.work, {
+          modelSelection: normalizeModelSelection(fallbackSelection),
+        });
+      }
+      yield* wakeAfterCommandAdmission();
+      return;
+    }
     yield* deliveryGate.withPermitsIfAvailable(1)(
       Effect.gen(function* () {
         const request = yield* controlGate.withPermits(1)(
@@ -1722,6 +1874,9 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     }
     const submit = command.command;
     const commandId = command.commandId;
+    if (leaseMiddleware !== undefined) {
+      return yield* startLeaseAcquisitionForCommand(command, input);
+    }
     const resolution = yield* runScheduler.resolve({
       sessionId: sessionContext.sessionId,
       commandId,
@@ -1810,6 +1965,9 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     if (pending.length === 0) {
       return yield* processInactiveStopCommand(command);
     }
+    if (leaseMiddleware !== undefined) {
+      return yield* startLeaseAcquisitionForCommand(command, input);
+    }
     const resolution = yield* runScheduler.resolve({
       sessionId: sessionContext.sessionId,
       commandId: command.commandId,
@@ -1859,6 +2017,642 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
         });
       }),
     );
+  });
+
+  const startLeaseAcquisitionForCommand = Effect.fnUntraced(function* (
+    command: DispatchCommandCandidate,
+    input: SessionRunInput,
+  ) {
+    const current = yield* currentReduced();
+    const work: RunSchedulingWork = { _tag: "Command", commandId: command.commandId };
+    const inputMessageIds = runSchedulingInputMessageIds(current, work);
+    const requestId = allocateLeaseRequestId(current);
+    const acquiring: AcquiringLeaseState = {
+      commandId: command.commandId,
+      requestId,
+      work,
+      command: command.command,
+      modelSelection: input.modelSelection,
+      ...(input.maxToolCallsPerRun === undefined
+        ? {}
+        : { maxToolCallsPerRun: input.maxToolCallsPerRun }),
+      inputMessageIds,
+      ...(command.admissionTrace === undefined ? {} : { admissionTrace: command.admissionTrace }),
+    };
+    yield* Ref.set(acquiringLease, acquiring);
+    yield* forkLeaseAcquisition(acquiring);
+    return SessionNoRunnableCommand.make({ reason: "acquiring-lease" });
+  });
+
+  const startLeaseAcquisitionForRecovery = Effect.fnUntraced(function* (
+    work: Extract<RunSchedulingWork, { readonly _tag: "Recovery" }>,
+    input: SessionRunInput,
+  ) {
+    const current = yield* currentReduced();
+    const commandRecord = current.commands.get(work.commandId);
+    if (commandRecord?.command === undefined || commandRecord.terminal !== undefined) {
+      return;
+    }
+    const requestId = allocateLeaseRequestId(current);
+    const acquiring: AcquiringLeaseState = {
+      commandId: work.commandId,
+      requestId,
+      work,
+      command: commandRecord.command,
+      modelSelection: input.modelSelection,
+      ...(input.maxToolCallsPerRun === undefined
+        ? {}
+        : { maxToolCallsPerRun: input.maxToolCallsPerRun }),
+      inputMessageIds: work.inputMessageIds,
+      ...(commandRecord.admissionTrace === undefined
+        ? {}
+        : { admissionTrace: commandRecord.admissionTrace }),
+    };
+    yield* Ref.set(acquiringLease, acquiring);
+    yield* forkLeaseAcquisition(acquiring);
+  });
+
+  const commitGrantedLeaseRun = Effect.fnUntraced(function* (params: {
+    readonly commandId: CommandId;
+    readonly requestId: LeaseRequestId;
+    readonly leaseToken: LeaseToken;
+    readonly work: RunSchedulingWork;
+    readonly expectedSource: "acquiring" | "awaiting";
+    readonly modelSelection: ModelSelectionPayload;
+    readonly maxToolCallsPerRun?: NonNegativeInt;
+    readonly admissionTrace?: DispatchCommandCandidate["admissionTrace"];
+  }): Effect.fn.Return<EDALeaseGrantResult, SessionStateError> {
+    const initial = yield* currentReduced();
+    const command = initial.commands.get(params.commandId);
+    if (command?.command === undefined || command.terminal !== undefined) {
+      return {
+        _tag: "Rejected",
+        reason: command?.terminal?._tag === "Cancelled" ? "cancelled" : "stale",
+      };
+    }
+    const admitted = command.command;
+    const predecessor =
+      params.work._tag === "Recovery" ? initial.runs.get(params.work.interruptedRunId) : undefined;
+    const runId = yield* ids.makeRunId();
+    const trace = yield* startRunTrace({
+      commandId: command.commandId,
+      admissionTrace: params.admissionTrace ?? command.admissionTrace,
+      modelSelection: params.modelSelection,
+      runId,
+    });
+    return yield* closeRunTraceOnFailure(
+      trace,
+      Effect.gen(function* () {
+        const started = yield* withAppendGate(
+          Effect.gen(function* () {
+            const current = yield* currentReduced();
+            const currentAcquiring = yield* Ref.get(acquiringLease);
+            const sourceMatches =
+              params.expectedSource === "awaiting"
+                ? current.awaitingLease?.commandId === params.commandId &&
+                  current.awaitingLease.requestId === params.requestId
+                : currentAcquiring?.commandId === params.commandId &&
+                  currentAcquiring.requestId === params.requestId;
+            if (!sourceMatches) {
+              const liveCmd = current.commands.get(params.commandId);
+              return {
+                _tag: "Rejected" as const,
+                reason:
+                  liveCmd?.terminal?._tag === "Cancelled"
+                    ? ("cancelled" as const)
+                    : ("stale" as const),
+              };
+            }
+            const revalidated = runGrantability(current, params.work);
+            if (revalidated._tag !== "Grantable") {
+              if (currentAcquiring?.requestId === params.requestId) {
+                yield* Ref.set(acquiringLease, undefined);
+              }
+              return {
+                _tag: "Rejected" as const,
+                reason:
+                  revalidated._tag === "Blocked" && revalidated.reason === "pending-control"
+                    ? ("cancelled" as const)
+                    : ("stale" as const),
+              };
+            }
+            const inputMessageIds = [...revalidated.inputMessageIds];
+            const syntheticMessageId =
+              params.work._tag !== "Recovery" &&
+              admitted._tag === "SubmitMessage" &&
+              inputMessageIds.length === 0
+                ? yield* ids.makeMessageId()
+                : undefined;
+            if (syntheticMessageId !== undefined) {
+              inputMessageIds.push(syntheticMessageId);
+            }
+            const policy = runStartPolicy({
+              commandId: command.commandId,
+              command: admitted,
+              runId,
+              modelSelection: params.modelSelection,
+              inputMessageIds,
+            });
+            const policyAdmitted =
+              policy._tag === "StartRun"
+                ? yield* admitPolicyEvents("wrapRunStart", policy.events)
+                : undefined;
+            const effectiveDecision:
+              | Exclude<EDARunStartDecision, { _tag: "StartRun" }>
+              | undefined =
+              policy._tag !== "StartRun"
+                ? policy
+                : policyAdmitted !== undefined && Result.isFailure(policyAdmitted)
+                  ? {
+                      _tag: "CancelCommand",
+                      reason: `Policy middleware rejected app event: ${policyAdmitted.failure}`,
+                    }
+                  : undefined;
+            if (effectiveDecision !== undefined) {
+              const skipped = yield* skippedRunEvents(
+                effectiveDecision,
+                command.commandId,
+                inputMessageIds,
+              );
+              const cancelLease =
+                params.expectedSource === "awaiting"
+                  ? [
+                      yield* events.runLeaseCancelled({
+                        commandId: command.commandId,
+                        requestId: params.requestId,
+                        reason: "policy-skipped",
+                      }),
+                    ]
+                  : [];
+              if (currentAcquiring?.requestId === params.requestId) {
+                yield* Ref.set(acquiringLease, undefined);
+              }
+              yield* commitDurableEntriesWithinGate(
+                [...cancelLease, ...skipped].map((event) => ({ event })),
+              );
+              return { _tag: "Rejected" as const, reason: "cancelled" as const };
+            }
+            const batch: Array<DurableEventEnvelope> = [];
+            let commandStarted: CommittedDurableEvent | undefined;
+            if (params.work._tag === "Recovery") {
+              if (command.startedSeq === undefined || predecessor === undefined) {
+                return yield* Effect.die(
+                  new Error("Recovery lease grant requires its started command and predecessor"),
+                );
+              }
+              [commandStarted] = yield* store.loadCommittedEventsBySeq([command.startedSeq]);
+              if (commandStarted?.event.type !== "CommandStarted") {
+                return yield* Effect.die(
+                  new Error("Recovery lease grant is missing CommandStarted"),
+                );
+              }
+            } else {
+              batch.push(yield* events.commandStarted({ commandId: command.commandId }));
+              if (admitted._tag === "SubmitMessage" && syntheticMessageId !== undefined) {
+                batch.push(
+                  yield* events.userMessageCommitted({
+                    commandId: command.commandId,
+                    messageId: syntheticMessageId,
+                    content: admitted.content,
+                  }),
+                );
+              }
+            }
+            const commandIds = predecessor?.commandIds ?? [
+              command.commandId,
+              ...(admitted._tag === "ResumePendingMessages"
+                ? inputMessageIds.flatMap((messageId) => {
+                    const message = current.messages.get(messageId);
+                    return message?._tag === "User" || message?._tag === "Steering"
+                      ? [message.commandId]
+                      : [];
+                  })
+                : []),
+            ];
+            batch.push(
+              yield* events.runStarted({
+                runId,
+                commandIds,
+                modelSelection: params.modelSelection,
+                trace: trace.runTrace,
+                leaseToken: params.leaseToken,
+                leaseRequestId: params.requestId,
+              }),
+            );
+            if (params.work._tag === "Recovery") {
+              batch.push(
+                yield* events.recoveryCompleted({
+                  trigger: "runtime-restart",
+                  continuation: {
+                    commandId: command.commandId,
+                    interruptedRunId: params.work.interruptedRunId,
+                    replacementRunId: runId,
+                  },
+                }),
+              );
+            }
+            if (policyAdmitted !== undefined && Result.isSuccess(policyAdmitted)) {
+              batch.push(...policyAdmitted.success);
+            }
+            if (currentAcquiring?.requestId === params.requestId) {
+              yield* Ref.set(acquiringLease, undefined);
+            }
+            const committed = yield* commitDurableEntriesWithinGate(
+              batch.map((event) => ({ event })),
+            );
+            commandStarted ??= committed[0];
+            if (commandStarted === undefined) {
+              return yield* Effect.die(new Error("Granted lease run must have CommandStarted"));
+            }
+            return {
+              _tag: "Accepted" as const,
+              commandStarted,
+              inputMessageIds,
+            };
+          }),
+        );
+        if (started._tag === "Rejected") {
+          yield* Scope.close(trace.runScope, Exit.void);
+          return started;
+        }
+        yield* startTurn({
+          commandId: command.commandId,
+          commandStarted: started.commandStarted,
+          inputMessageIds: started.inputMessageIds,
+          runId,
+          modelSelection: params.modelSelection,
+          ...(params.maxToolCallsPerRun === undefined
+            ? {}
+            : { maxToolCallsPerRun: params.maxToolCallsPerRun }),
+          runScope: trace.runScope,
+          runSpan: trace.runSpan,
+        });
+        return { _tag: "Accepted" as const };
+      }),
+    );
+  });
+
+  const forkLeaseAcquisition = (acquiring: AcquiringLeaseState) =>
+    keepAlive
+      .withActiveWork(
+        `lease-acquire:${acquiring.requestId}`,
+        Effect.gen(function* () {
+          const lease = leaseMiddleware;
+          if (lease === undefined) return;
+          const snap = yield* currentData();
+          const acquireContext: EDALeaseAcquireContext = {
+            sessionId: sessionContext.sessionId,
+            commandId: acquiring.commandId,
+            command: acquiring.command,
+            requestId: acquiring.requestId,
+            work: acquiring.work,
+            modelSelection: acquiring.modelSelection,
+            inputMessageIds: acquiring.inputMessageIds,
+            state: snap.reduced,
+            reducerStates: snap.reducerStates,
+            registry,
+          };
+          const acquireRetrySchedule = Schedule.jittered(
+            Schedule.exponential(Duration.millis(100)),
+          ).pipe(Schedule.while(({ attempt }) => attempt <= 2));
+          const acquireResult = yield* Effect.result(
+            Effect.suspend(() => lease.acquire(acquireContext)).pipe(
+              Effect.retry({
+                schedule: acquireRetrySchedule,
+                while: (error) => error._tag === "EDALeaseError",
+              }),
+            ),
+          );
+
+          if (Result.isFailure(acquireResult)) {
+            const error = acquireResult.failure;
+            const committedRetryWait = yield* withAppendGate(
+              Effect.gen(function* () {
+                const stillAcquiring = yield* Ref.get(acquiringLease);
+                const current = yield* currentReduced();
+                if (
+                  stillAcquiring?.requestId !== acquiring.requestId ||
+                  stillAcquiring.commandId !== acquiring.commandId ||
+                  runGrantability(current, acquiring.work)._tag !== "Grantable"
+                ) {
+                  if (stillAcquiring?.requestId === acquiring.requestId) {
+                    yield* Ref.set(acquiringLease, undefined);
+                  }
+                  return false;
+                }
+                yield* Ref.set(acquiringLease, undefined);
+                const awaited = yield* events.runLeaseAwaited({
+                  commandId: acquiring.commandId,
+                  requestId: acquiring.requestId,
+                  work: acquiring.work,
+                  reason: "lease-acquire-retry",
+                  details: { message: error.message },
+                });
+                yield* commitDurableEntriesWithinGate([{ event: awaited }]);
+                return true;
+              }),
+            );
+            if (committedRetryWait) {
+              yield* Ref.set(leaseRetryWakeupPending, true);
+              yield* reconcileSchedulingWakeup();
+            }
+            yield* wakeAfterCommandAdmission();
+            return;
+          }
+
+          const result = acquireResult.success;
+
+          if (result._tag === "Stale") {
+            yield* withAppendGate(
+              Effect.gen(function* () {
+                const stillAcquiring = yield* Ref.get(acquiringLease);
+                if (stillAcquiring?.requestId === acquiring.requestId) {
+                  yield* Ref.set(acquiringLease, undefined);
+                }
+              }),
+            );
+            yield* wakeAfterCommandAdmission();
+            return;
+          }
+
+          if (result._tag === "Wait") {
+            const outcome = yield* withAppendGate(
+              Effect.gen(function* () {
+                const stillAcquiring = yield* Ref.get(acquiringLease);
+                const current = yield* currentReduced();
+                const alreadyStarted = Array.from(current.runs.values()).some(
+                  (run) => run.leaseRequestId === acquiring.requestId,
+                );
+                if (alreadyStarted) {
+                  if (stillAcquiring?.requestId === acquiring.requestId) {
+                    yield* Ref.set(acquiringLease, undefined);
+                  }
+                  return "already-started" as const;
+                }
+                if (
+                  stillAcquiring?.requestId !== acquiring.requestId ||
+                  stillAcquiring.commandId !== acquiring.commandId ||
+                  runGrantability(current, acquiring.work)._tag !== "Grantable"
+                ) {
+                  if (stillAcquiring?.requestId === acquiring.requestId) {
+                    yield* Ref.set(acquiringLease, undefined);
+                  }
+                  return "cas-failed" as const;
+                }
+                yield* Ref.set(acquiringLease, undefined);
+                const awaited = yield* events.runLeaseAwaited({
+                  commandId: acquiring.commandId,
+                  requestId: acquiring.requestId,
+                  work: acquiring.work,
+                  ...(result.reason === undefined ? {} : { reason: result.reason }),
+                  ...(result.details !== undefined
+                    ? { details: result.details }
+                    : result.position === undefined
+                      ? {}
+                      : { details: { position: result.position } }),
+                });
+                yield* commitDurableEntriesWithinGate([{ event: awaited }]);
+                return "awaited" as const;
+              }),
+            );
+            if (outcome === "cas-failed") {
+              yield* cancelWaiterBestEffort({
+                sessionId: sessionContext.sessionId,
+                requestId: acquiring.requestId,
+                commandId: acquiring.commandId,
+              });
+            }
+            yield* wakeAfterCommandAdmission();
+            return;
+          }
+
+          // Fast path: Granted -> CAS revalidate and start turn inside controlGate + withAppendGate!
+          const grantOutcome = yield* controlGate.withPermits(1)(
+            commitGrantedLeaseRun({
+              commandId: acquiring.commandId,
+              requestId: acquiring.requestId,
+              leaseToken: result.leaseToken,
+              work: acquiring.work,
+              expectedSource: "acquiring",
+              modelSelection: acquiring.modelSelection,
+              ...(acquiring.maxToolCallsPerRun === undefined
+                ? {}
+                : { maxToolCallsPerRun: acquiring.maxToolCallsPerRun }),
+              ...(acquiring.admissionTrace === undefined
+                ? {}
+                : { admissionTrace: acquiring.admissionTrace }),
+            }),
+          );
+          if (grantOutcome._tag === "Rejected") {
+            yield* releaseLeaseBestEffort({
+              sessionId: sessionContext.sessionId,
+              leaseToken: result.leaseToken,
+              commandId: acquiring.commandId,
+              reason: "cas-aborted",
+            });
+          }
+          yield* wakeAfterCommandAdmission();
+        }),
+      )
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.gen(function* () {
+            yield* Ref.update(acquiringLease, (current) =>
+              current?.requestId === acquiring.requestId ? undefined : current,
+            );
+            yield* markFatalIfDurable(cause);
+            yield* Effect.logError("Lease acquisition worker failed", {
+              requestId: acquiring.requestId,
+              commandId: acquiring.commandId,
+              cause: Cause.pretty(cause),
+            });
+          }),
+        ),
+        Effect.forkIn(runtimeScope),
+        Effect.asVoid,
+      );
+
+  const grantLease = Effect.fn("agent.lease.grant")(function* (
+    grant: EDALeaseGrantInput,
+    input: SessionRunInput,
+  ): Effect.fn.Return<EDALeaseGrantResult, SessionStateError> {
+    if (grant.sessionId !== sessionContext.sessionId) {
+      return { _tag: "Rejected", reason: "stale" };
+    }
+    const outcome = yield* controlGate.withPermits(1)(
+      keepAlive
+        .withActiveWork(
+          "lease-grant",
+          Effect.gen(function* () {
+            yield* failIfFatal;
+            const initial = yield* currentReduced();
+            // Idempotent duplicate delivery for an already-active run holding this exact leaseToken.
+            const alreadyActive = Array.from(initial.runs.values()).some(
+              (run) => run.terminal === undefined && run.leaseToken === grant.leaseToken,
+            );
+            if (alreadyActive) {
+              return { _tag: "Accepted" as const, releaseReason: undefined };
+            }
+            const acquiring = yield* Ref.get(acquiringLease);
+            const matchedAwaiting =
+              initial.awaitingLease !== undefined &&
+              initial.awaitingLease.commandId === grant.commandId &&
+              initial.awaitingLease.requestId === grant.requestId
+                ? initial.awaitingLease
+                : undefined;
+            const matchedAcquiring =
+              acquiring !== undefined &&
+              acquiring.commandId === grant.commandId &&
+              acquiring.requestId === grant.requestId
+                ? acquiring
+                : undefined;
+            if (matchedAwaiting === undefined && matchedAcquiring === undefined) {
+              const cmd = initial.commands.get(grant.commandId);
+              return {
+                _tag: "Rejected" as const,
+                reason:
+                  cmd?.terminal?._tag === "Cancelled" ? ("cancelled" as const) : ("stale" as const),
+                releaseReason: "stale-unblock",
+              };
+            }
+            const work = matchedAwaiting?.work ?? matchedAcquiring!.work;
+            const predecessor =
+              work._tag === "Recovery" ? initial.runs.get(work.interruptedRunId) : undefined;
+            const modelSelection = normalizeModelSelection(
+              matchedAcquiring?.modelSelection ??
+                predecessor?.modelSelection ??
+                initial.modelSelection ??
+                input.modelSelection,
+            );
+            const committed = yield* commitGrantedLeaseRun({
+              commandId: grant.commandId,
+              requestId: grant.requestId,
+              leaseToken: grant.leaseToken,
+              work,
+              expectedSource: matchedAwaiting !== undefined ? "awaiting" : "acquiring",
+              modelSelection,
+              ...(matchedAcquiring?.maxToolCallsPerRun !== undefined
+                ? { maxToolCallsPerRun: matchedAcquiring.maxToolCallsPerRun }
+                : input.maxToolCallsPerRun === undefined
+                  ? {}
+                  : { maxToolCallsPerRun: input.maxToolCallsPerRun }),
+              ...(matchedAcquiring?.admissionTrace === undefined
+                ? {}
+                : { admissionTrace: matchedAcquiring.admissionTrace }),
+            });
+            if (committed._tag === "Accepted") {
+              const hadRetryWakeup = yield* Ref.getAndSet(leaseRetryWakeupPending, false);
+              if (hadRetryWakeup) yield* reconcileSchedulingWakeup();
+              yield* wakeAfterCommandAdmission();
+              return { _tag: "Accepted" as const, releaseReason: undefined };
+            }
+            return {
+              _tag: "Rejected" as const,
+              reason: committed.reason,
+              releaseReason: "stale-unblock",
+            };
+          }),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.gen(function* () {
+              yield* markFatalIfDurable(cause);
+              return yield* Effect.failCause(cause);
+            }),
+          ),
+        ),
+    );
+    if (outcome._tag === "Rejected") {
+      yield* releaseLeaseBestEffort({
+        sessionId: sessionContext.sessionId,
+        leaseToken: grant.leaseToken,
+        commandId: grant.commandId,
+        reason: outcome.releaseReason,
+      });
+      return { _tag: "Rejected", reason: outcome.reason };
+    }
+    return { _tag: "Accepted" };
+  });
+
+  const interruptLeaseCommand = Effect.fnUntraced(function* (
+    control: DispatchCommandCandidate,
+    target:
+      | {
+          readonly kind: "acquiring";
+          readonly state: AcquiringLeaseState;
+        }
+      | {
+          readonly kind: "awaiting";
+          readonly awaiting: NonNullable<ReducedState["awaitingLease"]>;
+        },
+    reason: "stopped" | "interrupted",
+  ) {
+    const current = yield* currentReduced();
+    const isStop = control.command._tag === "StopTurn";
+    const ownerCommandId =
+      target.kind === "acquiring" ? target.state.commandId : target.awaiting.commandId;
+    const ownerWork = target.kind === "acquiring" ? target.state.work : target.awaiting.work;
+    const ownerMessageIds = runSchedulingInputMessageIds(current, ownerWork);
+    const ownerMessageSet = new Set(ownerMessageIds);
+    const otherPendingMessageIds = [
+      ...current.commandQueues.pendingQueue,
+      ...current.commandQueues.pendingSteers,
+    ]
+      .filter(
+        (message) =>
+          message.commandId !== control.commandId && !ownerMessageSet.has(message.messageId),
+      )
+      .map((message) => message.messageId);
+
+    const batch: Array<DurableEventEnvelope> = [];
+    if (isStop) batch.push(yield* events.commandStarted({ commandId: control.commandId }));
+    if (target.kind === "awaiting") {
+      batch.push(
+        yield* events.runLeaseCancelled({
+          commandId: target.awaiting.commandId,
+          requestId: target.awaiting.requestId,
+          reason,
+        }),
+      );
+    }
+    for (const messageId of ownerMessageIds) {
+      batch.push(
+        yield* events.userMessageCancelled({
+          commandId: control.commandId,
+          messageId,
+          reason: "user-cancel",
+        }),
+      );
+    }
+    const [firstOther, ...restOther] = otherPendingMessageIds;
+    if (firstOther !== undefined) {
+      batch.push(
+        yield* events.pendingMessagesPaused({
+          leaseRequestId:
+            target.kind === "acquiring" ? target.state.requestId : target.awaiting.requestId,
+          interruptionCommandId: control.commandId,
+          messageIds: [firstOther, ...restOther],
+          reason: "user-interrupted",
+        }),
+      );
+    }
+    batch.push(yield* events.commandCancelled({ commandId: ownerCommandId, reason }));
+    if (isStop) batch.push(yield* events.commandCompleted({ commandId: control.commandId }));
+
+    if (target.kind === "acquiring") {
+      yield* Ref.set(acquiringLease, undefined);
+    }
+    const committed = yield* appendDurableBatch(batch);
+    if (target.kind === "awaiting") {
+      const hadRetryWakeup = yield* Ref.getAndSet(leaseRetryWakeupPending, false);
+      if (hadRetryWakeup) yield* reconcileSchedulingWakeup();
+      yield* cancelWaiterBestEffort({
+        sessionId: sessionContext.sessionId,
+        requestId: target.awaiting.requestId,
+        commandId: target.awaiting.commandId,
+      }).pipe(Effect.forkIn(runtimeScope));
+    }
+    return committed;
   });
 
   /**
@@ -2485,8 +3279,30 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
       );
     }
 
+    if (reduced.awaitingLease !== undefined) {
+      recoveryEvents.push(
+        yield* events.runLeaseCancelled({
+          commandId: reduced.awaitingLease.commandId,
+          requestId: reduced.awaitingLease.requestId,
+          reason: "runtime-restart",
+        }),
+      );
+    }
+
+    const recoveryLeaseWork: Extract<RunSchedulingWork, { readonly _tag: "Recovery" }> | undefined =
+      reduced.awaitingLease?.work._tag === "Recovery"
+        ? reduced.awaitingLease.work
+        : plan.continuation !== undefined && leaseMiddleware !== undefined
+          ? {
+              _tag: "Recovery",
+              commandId: plan.continuation.command.commandId,
+              interruptedRunId: plan.continuation.run.runId,
+              inputMessageIds: plan.continuation.inputMessageIds,
+            }
+          : undefined;
+
     const resolution =
-      plan.continuation === undefined
+      plan.continuation === undefined || leaseMiddleware !== undefined
         ? undefined
         : yield* runScheduler.resolve({
             sessionId: sessionContext.sessionId,
@@ -2503,7 +3319,9 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
       );
     }
     let continuationRunId =
-      plan.continuation === undefined || resolution?._tag === "Deferred"
+      plan.continuation === undefined ||
+      resolution?._tag === "Deferred" ||
+      leaseMiddleware !== undefined
         ? undefined
         : yield* ids.makeRunId();
     if (plan.continuation && continuationRunId !== undefined) {
@@ -2586,6 +3404,17 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
 
       const committed =
         recoveryEvents.length === 0 ? [] : yield* appendDurableBatch(recoveryEvents);
+      if (leaseMiddleware !== undefined) {
+        const runsToRelease = [
+          ...plan.activeRuns,
+          ...(plan.completion === undefined ? [] : [plan.completion.run]),
+        ];
+        for (const run of runsToRelease) {
+          if (run.leaseToken !== undefined) {
+            yield* releaseRunLeaseIfHeld(run.leaseToken, run.runId, "startup-recovery");
+          }
+        }
+      }
       if (resolution?._tag === "Deferred") yield* forkSchedulingDelivery();
       const nextPlan = planSessionRecovery(
         yield* currentReduced(),
@@ -2597,24 +3426,35 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
           : recoveryPolicyOptions,
       );
       const reachedFixedPoint =
-        plan.continuation === undefined || continuationRunId === undefined
-          ? isSessionRecoveryPlanEmpty(nextPlan)
-          : nextPlan.activeCommands.length === 1 &&
-            nextPlan.activeCommands[0]?.commandId === plan.continuation.command.commandId &&
-            nextPlan.activeRuns.length === 1 &&
-            nextPlan.activeRuns[0]?.runId === continuationRunId &&
+        recoveryLeaseWork !== undefined
+          ? nextPlan.activeCommands.length === 1 &&
+            nextPlan.activeCommands[0]?.commandId === recoveryLeaseWork.commandId &&
+            nextPlan.activeRuns.length === 0 &&
             nextPlan.activeTurns.length === 0 &&
             nextPlan.activeInferences.length === 0 &&
             nextPlan.openToolCalls.length === 0 &&
             nextPlan.pendingStopRequests.length === 0 &&
             nextPlan.openCompactions.length === 0 &&
             nextPlan.messageIdsToPause.length === 0 &&
-            nextPlan.messageIdsToResume.length === 0 &&
-            nextPlan.continuation?.inputMessageIds.length ===
-              plan.continuation.inputMessageIds.length &&
-            nextPlan.continuation.inputMessageIds.every((messageId) =>
-              plan.continuation?.inputMessageIds.includes(messageId),
-            );
+            nextPlan.messageIdsToResume.length === 0
+          : plan.continuation === undefined || continuationRunId === undefined
+            ? isSessionRecoveryPlanEmpty(nextPlan)
+            : nextPlan.activeCommands.length === 1 &&
+              nextPlan.activeCommands[0]?.commandId === plan.continuation.command.commandId &&
+              nextPlan.activeRuns.length === 1 &&
+              nextPlan.activeRuns[0]?.runId === continuationRunId &&
+              nextPlan.activeTurns.length === 0 &&
+              nextPlan.activeInferences.length === 0 &&
+              nextPlan.openToolCalls.length === 0 &&
+              nextPlan.pendingStopRequests.length === 0 &&
+              nextPlan.openCompactions.length === 0 &&
+              nextPlan.messageIdsToPause.length === 0 &&
+              nextPlan.messageIdsToResume.length === 0 &&
+              nextPlan.continuation?.inputMessageIds.length ===
+                plan.continuation.inputMessageIds.length &&
+              nextPlan.continuation.inputMessageIds.every((messageId) =>
+                plan.continuation?.inputMessageIds.includes(messageId),
+              );
       if (!reachedFixedPoint) {
         return yield* Effect.die(
           new Error("Startup recovery did not reach a fixed point before live execution"),
@@ -2622,6 +3462,7 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
       }
       return {
         committed,
+        recoveryLeaseWork,
         continuation:
           plan.continuation === undefined ||
           continuationRunId === undefined ||
@@ -2806,16 +3647,62 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
               );
             }
           }
+          const currentAcquiring = yield* Ref.get(acquiringLease);
+          if (
+            currentAcquiring !== undefined &&
+            (currentAcquiring.commandId === target.commandId ||
+              currentAcquiring.inputMessageIds.includes(target.messageId))
+          ) {
+            yield* Ref.set(acquiringLease, undefined);
+          }
+          const awaiting = current.awaitingLease;
+          const awaitingOwnsTarget =
+            awaiting !== undefined &&
+            (awaiting.commandId === target.commandId ||
+              runSchedulingInputMessageIds(current, awaiting.work).includes(target.messageId));
+          const leaseEvents: Array<DurableEventEnvelope> = [];
+          if (awaitingOwnsTarget && awaiting !== undefined) {
+            leaseEvents.push(
+              yield* events.runLeaseCancelled({
+                commandId: awaiting.commandId,
+                requestId: awaiting.requestId,
+                reason: "message-cancelled",
+              }),
+            );
+            const awaitingOwner = current.commands.get(awaiting.commandId);
+            if (
+              awaiting.commandId !== target.commandId &&
+              awaitingOwner !== undefined &&
+              awaitingOwner.terminal === undefined
+            ) {
+              leaseEvents.push(
+                yield* events.commandCancelled({
+                  commandId: awaiting.commandId,
+                  reason: "pending message cancelled",
+                }),
+              );
+            }
+          }
           const completed = yield* events.commandCompleted({ commandId: controlCommandId });
           const committed = yield* appendDurableBatch([
             cancelled,
             ...originCancelled,
             ...schedulingEvents,
+            ...leaseEvents,
             completed,
           ]);
           if (schedulingEvents.length > 0) {
             yield* reconcileSchedulingWakeup();
             yield* forkSchedulingDelivery();
+          }
+          if (awaitingOwnsTarget && awaiting !== undefined) {
+            const hadRetryWakeup = yield* Ref.getAndSet(leaseRetryWakeupPending, false);
+            if (hadRetryWakeup) yield* reconcileSchedulingWakeup();
+            yield* cancelWaiterBestEffort({
+              sessionId: sessionContext.sessionId,
+              requestId: awaiting.requestId,
+              commandId: awaiting.commandId,
+            }).pipe(Effect.forkIn(runtimeScope));
           }
           return {
             started,
@@ -3181,6 +4068,86 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
       return execution.result;
     }
 
+    if (execution === undefined) {
+      const currentAcquiring = yield* Ref.get(acquiringLease);
+      if (currentAcquiring !== undefined) {
+        const control = waitingLeaseControl(current, currentAcquiring.commandId);
+        if (control === undefined) {
+          return SessionNoRunnableCommand.make({ reason: "acquiring-lease" });
+        }
+        switch (control.command._tag) {
+          case "CancelPendingMessage":
+            return yield* cancelPendingMessage(control);
+          case "PromotePendingMessage":
+            return yield* promotePendingMessage(control);
+          case "StopTurn": {
+            const committed = yield* interruptLeaseCommand(
+              control,
+              { kind: "acquiring", state: currentAcquiring },
+              "stopped",
+            );
+            const started = committed[0];
+            const completed = committed.at(-1);
+            if (started === undefined || completed === undefined) {
+              return yield* Effect.die(
+                new Error("Stopping an acquiring lease must commit its control lifecycle"),
+              );
+            }
+            return {
+              started,
+              outcome: SessionCommandCompleted.make({ committed: completed }),
+            } satisfies SessionCommandResult;
+          }
+          case "SubmitMessage":
+            yield* interruptLeaseCommand(
+              control,
+              { kind: "acquiring", state: currentAcquiring },
+              "interrupted",
+            );
+            return yield* startSubmitCommand(control, input);
+          default:
+            return SessionNoRunnableCommand.make({ reason: "acquiring-lease" });
+        }
+      }
+
+      if (current.awaitingLease !== undefined) {
+        const awaiting = current.awaitingLease;
+        const control = waitingLeaseControl(current);
+        if (control === undefined) {
+          return SessionNoRunnableCommand.make({ reason: "awaiting-lease" });
+        }
+        switch (control.command._tag) {
+          case "CancelPendingMessage":
+            return yield* cancelPendingMessage(control);
+          case "PromotePendingMessage":
+            return yield* promotePendingMessage(control);
+          case "StopTurn": {
+            const committed = yield* interruptLeaseCommand(
+              control,
+              { kind: "awaiting", awaiting },
+              "stopped",
+            );
+            const started = committed[0];
+            const completed = committed.at(-1);
+            if (started === undefined || completed === undefined) {
+              return yield* Effect.die(
+                new Error("Stopping an awaiting lease must commit its control lifecycle"),
+              );
+            }
+            return {
+              started,
+              outcome: SessionCommandCompleted.make({ committed: completed }),
+            } satisfies SessionCommandResult;
+          }
+          case "SubmitMessage":
+            yield* interruptLeaseCommand(control, { kind: "awaiting", awaiting }, "interrupted");
+            return yield* startSubmitCommand(control, input);
+          default:
+            return SessionNoRunnableCommand.make({ reason: "awaiting-lease" });
+        }
+      }
+    }
+
     if (execution === undefined && current.runSchedulingRequest !== undefined) {
       const control = waitingRunControl(current);
       if (control === undefined)
@@ -3389,6 +4356,8 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
         recovery.continuation,
         withFatalRecording(resumeRecoveredCommand(recovery.continuation, input)),
       );
+    } else if (recovery.recoveryLeaseWork !== undefined) {
+      yield* startLeaseAcquisitionForRecovery(recovery.recoveryLeaseWork, input);
     }
   });
 
@@ -3455,7 +4424,12 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
     const reinvocations = yield* plannedReinvocations(yield* currentReduced());
     if (reinvocations.length === 0) {
       yield* runStartupRecovery(input);
-      yield* forkSchedulingDelivery();
+      if (
+        leaseMiddleware === undefined ||
+        (yield* currentReduced()).runSchedulingRequest !== undefined
+      ) {
+        yield* forkSchedulingDelivery();
+      }
       // The first drain settles before start returns. A host deciding whether a cold-started
       // session is idle (a Durable Object alarm) must see that drain's keep-alive lease released;
       // a lease taken after the decision re-arms the heartbeat, and the object wakes forever.
@@ -3490,7 +4464,16 @@ const makeLiveSessionState = Effect.fnUntraced(function* (options?: SessionState
       Effect.ensuring(
         Ref.set(recoveringInBackground, false).pipe(Effect.andThen(controlGate.release(1))),
       ),
-      Effect.andThen(forkSchedulingDelivery()),
+      Effect.andThen(
+        Effect.gen(function* () {
+          if (
+            leaseMiddleware === undefined ||
+            (yield* currentReduced()).runSchedulingRequest !== undefined
+          ) {
+            yield* forkSchedulingDelivery();
+          }
+        }),
+      ),
       Effect.andThen(drainAndLog(input)),
       Effect.andThen(runLiveControlLoop(input)),
       // Startup failing synchronously fails the runtime build; failing here must be as loud, or

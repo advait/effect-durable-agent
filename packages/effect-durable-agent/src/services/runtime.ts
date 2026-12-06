@@ -15,6 +15,7 @@ import {
   SystemPromptText,
 } from "../types/events";
 import type { PositionedEvent } from "../types/events";
+import type { EDALeaseGrantInput } from "./middleware";
 import { SessionState } from "./session-state";
 import type {
   EDASubmittable,
@@ -70,6 +71,8 @@ export interface EDARuntimeShape {
   /** Durable request reconciliation for trusted external schedulers. */
   readonly runRequestOutcome: EDASessionQueryShape["runRequestOutcome"];
   readonly grantRun: (command: GrantRunCommand) => ReturnType<SessionStateShape["grantRun"]>;
+  /** Trusted async lease-grant (`unblock`) callback from an external run-capacity coordinator. */
+  readonly grantLease: (grant: EDALeaseGrantInput) => ReturnType<SessionStateShape["grantLease"]>;
   /** Durable host wakeup callback; retry delivery without waiting for authorization. */
   readonly retryRunSchedulingDelivery: SessionStateShape["retryRunSchedulingDelivery"];
   /** Submit commands and/or app durable events durably and wake the dispatch process if needed. */
@@ -163,6 +166,7 @@ const makeLiveRuntime = (config: EDARuntimeConfig) =>
       sessionAtoms: sessionState.sessionAtoms,
       runRequestOutcome: query.runRequestOutcome,
       grantRun: (command: GrantRunCommand) => sessionState.grantRun(command, runInput),
+      grantLease: (grant: EDALeaseGrantInput) => sessionState.grantLease(grant, runInput),
       retryRunSchedulingDelivery: () => sessionState.retryRunSchedulingDelivery(),
       submit,
       decide: <Input, Result, Rejection>(

@@ -1,7 +1,11 @@
 import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import { classifyRecoverableWork } from "effect-durable-agent/domain/reduced-state";
-import type { EDAMiddlewareOptions } from "effect-durable-agent";
+import type {
+  EDALeaseGrantInput,
+  EDALeaseGrantResult,
+  EDAMiddlewareOptions,
+} from "effect-durable-agent";
 import type { IdGenerator } from "effect-durable-agent/services/id-generator";
 import {
   hasEDASessionStoreError,
@@ -198,6 +202,11 @@ export class EDASessionRuntime {
     await this.get(sessionId);
   }
 
+  /** Deliver a coordinator lease grant (`unblock`) into this session's runtime. */
+  grantLease(grant: EDALeaseGrantInput): Promise<EDALeaseGrantResult> {
+    return this.run(grant.sessionId, (eda) => eda.grantLease(grant));
+  }
+
   async run<A>(
     sessionId: SessionId,
     operation: (runtime: EDARuntimeShape) => Effect.Effect<A, unknown>,
@@ -224,7 +233,8 @@ export class EDASessionRuntime {
         if (this.state === state) {
           const active =
             this.keepAlive.hasPendingWork ||
-            snapshot.commandQueues.pendingCommands.length > 0 ||
+            (snapshot.awaitingLease === undefined &&
+              snapshot.commandQueues.pendingCommands.length > 0) ||
             (snapshot.runSchedulingRequest !== undefined &&
               snapshot.runSchedulingRequest.deliveredSeq === undefined) ||
             Object.values(classifyRecoverableWork(snapshot)).some((records) => records.length > 0);
@@ -349,6 +359,7 @@ export class EDASessionRuntime {
         config: this.options.config,
         policyMiddleware: this.options.policyMiddleware,
         inferenceMiddleware: this.options.inferenceMiddleware,
+        leaseMiddleware: this.options.leaseMiddleware,
         deciders: this.options.deciders,
         idGeneratorLayer: this.options.idGeneratorLayer,
         compactionExecutorLayer: this.options.compactionExecutorLayer,

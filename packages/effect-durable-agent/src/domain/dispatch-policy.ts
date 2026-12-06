@@ -98,6 +98,12 @@ export const decideDispatch = (state: ReducedState): DispatchDecision => {
   if (stop !== undefined) {
     return { _tag: "DispatchStartCommand", command: toCandidate(stop) };
   }
+  if (state.awaitingLease !== undefined) {
+    if (control?.command._tag === "SubmitMessage" && control.command.disposition === "interrupt") {
+      return { _tag: "DispatchStartCommand", command: toCandidate(control) };
+    }
+    return { _tag: "DispatchNoPendingCommand" };
+  }
   const next = nextIdleCommand(state);
   if (next === "orphan-pending-messages") {
     return {
@@ -112,7 +118,10 @@ export const decideDispatch = (state: ReducedState): DispatchDecision => {
 
 /** Promotion must retain a live or pending execution owner when the original command is terminal. */
 export const promotionNeedsResumeCommand = (
-  state: Pick<ReducedState, "commandQueues" | "messages" | "runSchedulingRequest">,
+  state: Pick<
+    ReducedState,
+    "commandQueues" | "messages" | "runSchedulingRequest" | "awaitingLease"
+  >,
   messageId: MessageId,
 ): boolean => {
   if (state.commandQueues.active?.runId !== undefined) return false;
@@ -120,6 +129,8 @@ export const promotionNeedsResumeCommand = (
   if (target?._tag !== "User" && target?._tag !== "Steering") return false;
   const waiting = state.runSchedulingRequest?.work;
   if (waiting?._tag === "Recovery" && waiting.inputMessageIds.includes(messageId)) return false;
+  const awaiting = state.awaitingLease?.work;
+  if (awaiting?._tag === "Recovery" && awaiting.inputMessageIds.includes(messageId)) return false;
   return !state.commandQueues.pendingCommands.some(
     (pending) =>
       pending.commandId === target.commandId ||

@@ -52,6 +52,8 @@ import {
   runSchedulingGrantedEventType,
   runSchedulingInvalidatedEventType,
   runSchedulingRequestedEventType,
+  runLeaseAwaitedEventType,
+  runLeaseCancelledEventType,
   runStartedEventType,
   sessionConfiguredEventType,
   deciderAcceptedEventType,
@@ -719,6 +721,38 @@ const interpretEvent = (
       });
       return;
     }
+    case runLeaseAwaitedEventType: {
+      const user = batch.user(transcriptRecordId.user(event.payload.commandId));
+      if (user === undefined || !isWaiting(user.state)) return;
+      const details = jsonUnknown(event.payload.details);
+      batch.put({
+        ...user,
+        updatedSeq: seq,
+        state: {
+          _tag: "AwaitingLease",
+          requestId: event.payload.requestId,
+          ...(event.payload.reason === undefined ? {} : { reason: event.payload.reason }),
+          ...(details === undefined ? {} : { details }),
+        },
+      });
+      return;
+    }
+    case runLeaseCancelledEventType: {
+      const user = batch.user(transcriptRecordId.user(event.payload.commandId));
+      if (
+        user === undefined ||
+        user.state._tag !== "AwaitingLease" ||
+        user.state.requestId !== event.payload.requestId
+      ) {
+        return;
+      }
+      batch.put({
+        ...user,
+        updatedSeq: seq,
+        state: user.disposition === "steer" ? { _tag: "Steering" } : { _tag: "Pending" },
+      });
+      return;
+    }
     case systemMessageCommittedEventType:
     case deciderAcceptedEventType:
     case runSchedulingRequestedEventType:
@@ -752,6 +786,7 @@ const interpretEvent = (
 /** Waiting for the agent: not yet consumed and not withdrawn. */
 const isWaiting = (state: TranscriptUserState): boolean =>
   state._tag === "Pending" ||
+  state._tag === "AwaitingLease" ||
   state._tag === "Paused" ||
   state._tag === "Promoted" ||
   state._tag === "Steering";
@@ -1102,6 +1137,19 @@ const jsonFailure = (error: FailurePayload): FailurePayload => {
     // Fall through to the fields every failure has.
   }
   return { message: error.message, ...(error.code === undefined ? {} : { code: error.code }) };
+};
+
+/** A JSON-safe projection of an arbitrary details payload; non-JSON values are dropped. */
+const jsonUnknown = (value: unknown): Schema.Json | undefined => {
+  if (value === undefined) return undefined;
+  try {
+    const json = JSON.stringify(value);
+    const normalized: unknown = json === undefined ? undefined : JSON.parse(json);
+    if (Schema.is(Schema.Json)(normalized)) return normalized;
+  } catch {
+    // Drop non-JSON details rather than failing transcript projection.
+  }
+  return undefined;
 };
 
 const mapNonEmpty = <A>(

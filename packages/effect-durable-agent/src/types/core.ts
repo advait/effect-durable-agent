@@ -29,6 +29,14 @@ export type RunId = typeof RunId.Type;
 export const RunRequestId = UuidV7String.pipe(Schema.brand("RunRequestId"));
 export type RunRequestId = typeof RunRequestId.Type;
 
+/** Monotonic per-session lease request identity (positive integer: 1, 2, 3, ...). */
+export const LeaseRequestId = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+export type LeaseRequestId = typeof LeaseRequestId.Type;
+
+/** Monotonic global lease token minted by a run-capacity coordinator (positive integer). */
+export const LeaseToken = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+export type LeaseToken = typeof LeaseToken.Type;
+
 /** One LLM invocation within a run. */
 export const TurnId = UuidV7String.pipe(Schema.brand("TurnId"));
 export type TurnId = typeof TurnId.Type;

@@ -10,6 +10,7 @@ import {
   type EDADecider,
 } from "effect-durable-agent/services/decider";
 
+import type { EDALeaseGrantInput, EDALeaseGrantResult } from "effect-durable-agent";
 import type {
   CommittedCommandTerminalEvent,
   EDARuntimeShape,
@@ -182,6 +183,19 @@ export class EDASessionController<ProjectionState extends object = never> {
     const parent = input.trace?.parent;
     return this.run(input.sessionId, (eda) => {
       const operation = eda.grantRun(input.command);
+      return parent === undefined || parent === null
+        ? operation
+        : operation.pipe(Effect.withParentSpan(toEdaExternalSpan(parent)));
+    });
+  }
+
+  /** Trusted coordinator lease-grant (`unblock`) ingress. */
+  grantLease(
+    grant: EDALeaseGrantInput & { readonly trace?: EDATraceMetadata },
+  ): Promise<EDALeaseGrantResult> {
+    const parent = grant.trace?.parent;
+    return this.run(grant.sessionId, (eda) => {
+      const operation = eda.grantLease(grant);
       return parent === undefined || parent === null
         ? operation
         : operation.pipe(Effect.withParentSpan(toEdaExternalSpan(parent)));

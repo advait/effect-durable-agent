@@ -289,6 +289,10 @@ export const planSessionRecovery = (
           state.runSchedulingRequest?.work._tag === "Recovery" &&
           state.runSchedulingRequest.work.inputMessageIds.includes(message.messageId)
         ) &&
+        !(
+          state.awaitingLease?.work._tag === "Recovery" &&
+          state.awaitingLease.work.inputMessageIds.includes(message.messageId)
+        ) &&
         !pendingCommandsById.has(message.commandId) &&
         !resumeOwnedMessageIds.has(message.messageId),
     )

@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 
 import {
   CommandId,
+  LeaseRequestId,
   MessageId,
   RunId,
   RunRequestId,
@@ -60,6 +61,18 @@ export const RunSchedulingRequestRecord = Schema.Struct({
 });
 export type RunSchedulingRequestRecord = typeof RunSchedulingRequestRecord.Type;
 
+/** First-class durable state for a command waiting on an external run capacity lease. */
+export const AwaitingLeaseRecord = Schema.Struct({
+  commandId: CommandId,
+  requestId: LeaseRequestId,
+  work: RunSchedulingWork,
+  awaitedSeq: SequenceNumber,
+  awaitedAtMs: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  reason: Schema.optionalKey(Schema.String),
+  details: Schema.optionalKey(Schema.Unknown),
+});
+export type AwaitingLeaseRecord = typeof AwaitingLeaseRecord.Type;
+
 /** A stale/duplicate permission is harmless and cannot allocate another run. */
 export const RunGrantResult = Schema.Union([
   Schema.TaggedStruct("Granted", { runId: RunId }),
@@ -82,7 +95,7 @@ export type RunRequestOutcome = typeof RunRequestOutcome.Type;
 /** Canonical records consulted by authorization policy, without an Effect-layer snapshot. */
 type SchedulingState = Pick<
   ReducedState,
-  "commands" | "runs" | "messages" | "commandQueues" | "runSchedulingRequest"
+  "commands" | "runs" | "messages" | "commandQueues" | "runSchedulingRequest" | "awaitingLease"
 >;
 
 /** A work's selected messages: those a run would consume, and those a pause still holds. */
@@ -276,6 +289,32 @@ export const planRunSchedulingCancellation = (
         requestId: request.requestId,
         replacementWork: { ...request.work, inputMessageIds: remainingInputs },
       };
+};
+
+/** Controls may change waiting lease work; later queued messages wait strictly behind it. */
+export const waitingLeaseControl = (
+  state: Pick<ReducedState, "commandQueues" | "awaitingLease">,
+  acquiringCommandId?: CommandId,
+): PendingCommand | undefined => {
+  const owner = acquiringCommandId ?? state.awaitingLease?.commandId;
+  const controls = state.commandQueues.activeControlCommands.filter(
+    (pending) =>
+      pending.commandId !== owner &&
+      (pending.command._tag !== "SubmitMessage" || pending.command.disposition === "interrupt"),
+  );
+  const priority = (pending: PendingCommand): number => {
+    switch (pending.command._tag) {
+      case "StopTurn":
+        return 0;
+      case "CancelPendingMessage":
+        return 1;
+      case "PromotePendingMessage":
+        return 2;
+      default:
+        return 3;
+    }
+  };
+  return controls.sort((a, b) => priority(a) - priority(b) || a.admittedSeq - b.admittedSeq)[0];
 };
 
 /** Stop/interrupt facts that invalidate authorization and pause pending work before any run. */

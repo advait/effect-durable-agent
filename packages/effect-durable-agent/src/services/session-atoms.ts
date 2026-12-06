@@ -182,6 +182,8 @@ const lifecycleSlice = ({
   recoveryContinuations,
   stopRequests,
   runSchedulingRequest,
+  awaitingLease,
+  lastLeaseRequestId,
   modelSelection,
   lastSeq,
 }: ReducedState) => ({
@@ -191,6 +193,8 @@ const lifecycleSlice = ({
   stopRequests,
   lastSeq,
   ...(runSchedulingRequest === undefined ? {} : { runSchedulingRequest }),
+  ...(awaitingLease === undefined ? {} : { awaitingLease }),
+  ...(lastLeaseRequestId === undefined ? {} : { lastLeaseRequestId }),
   ...(modelSelection === undefined ? {} : { modelSelection }),
 });
 
@@ -283,6 +287,8 @@ export const publishSessionAtoms = (
       prevLifecycle.recoveryContinuations !== next.recoveryContinuations ||
       prevLifecycle.stopRequests !== next.stopRequests ||
       prevLifecycle.runSchedulingRequest !== next.runSchedulingRequest ||
+      prevLifecycle.awaitingLease !== next.awaitingLease ||
+      prevLifecycle.lastLeaseRequestId !== next.lastLeaseRequestId ||
       prevLifecycle.modelSelection !== next.modelSelection
     ) {
       registry.set(lifecycleSource, lifecycleSlice(next));
@@ -292,6 +298,7 @@ export const publishSessionAtoms = (
         commands: next.commands,
         runs: next.runs,
         messages: next.messages,
+        ...(next.awaitingLease === undefined ? {} : { awaitingLease: next.awaitingLease }),
       });
     }
     if (forceAll || prevTokens !== next.tokenConsumption) {

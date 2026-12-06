@@ -61,6 +61,12 @@ import {
   RunSchedulingGrantedEvent,
   RunSchedulingGrantedPayload,
   runSchedulingGrantedEventType,
+  RunLeaseAwaitedEvent,
+  RunLeaseAwaitedPayload,
+  runLeaseAwaitedEventType,
+  RunLeaseCancelledEvent,
+  RunLeaseCancelledPayload,
+  runLeaseCancelledEventType,
   RunStartedEvent,
   RunStartedPayload,
   StopTurnAppliedEvent,
@@ -216,6 +222,12 @@ export interface EventFactoryShape {
   readonly runSchedulingGranted: (
     payload: RunSchedulingGrantedPayload,
   ) => Effect.Effect<RunSchedulingGrantedEvent>;
+  readonly runLeaseAwaited: (
+    payload: RunLeaseAwaitedPayload,
+  ) => Effect.Effect<RunLeaseAwaitedEvent>;
+  readonly runLeaseCancelled: (
+    payload: RunLeaseCancelledPayload,
+  ) => Effect.Effect<RunLeaseCancelledEvent>;
   readonly runStarted: (payload: RunStartedPayload) => Effect.Effect<RunStartedEvent>;
   readonly runCompleted: (payload: RunCompletedPayload) => Effect.Effect<RunCompletedEvent>;
   readonly runFailed: (payload: RunFailedPayload) => Effect.Effect<RunFailedEvent>;
@@ -399,6 +411,14 @@ export class EventFactory extends Context.Service<EventFactory, EventFactoryShap
         runSchedulingGranted: durable<RunSchedulingGrantedPayload, RunSchedulingGrantedEvent>(
           RunSchedulingGrantedEvent,
           runSchedulingGrantedEventType,
+        ),
+        runLeaseAwaited: durable<RunLeaseAwaitedPayload, RunLeaseAwaitedEvent>(
+          RunLeaseAwaitedEvent,
+          runLeaseAwaitedEventType,
+        ),
+        runLeaseCancelled: durable<RunLeaseCancelledPayload, RunLeaseCancelledEvent>(
+          RunLeaseCancelledEvent,
+          runLeaseCancelledEventType,
         ),
         runStarted: durable<RunStartedPayload, RunStartedEvent>(
           RunStartedEvent,

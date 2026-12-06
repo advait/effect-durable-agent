@@ -205,7 +205,7 @@ describe("reduced-state", () => {
             checkpointed
               ? Effect.succeed({
                   name,
-                  schemaVersion: 9,
+                  schemaVersion: frameworkReducedStateReducerSchemaVersion,
                   throughSeq: SequenceNumber.make(9),
                   payload: encodeReducedStateCheckpoint(reduceCommittedEvents(prefix)),
                   updatedAtMs: 1,
@@ -291,7 +291,7 @@ describe("reduced-state", () => {
             withCheckpoint
               ? Effect.succeed({
                   name,
-                  schemaVersion: 9,
+                  schemaVersion: frameworkReducedStateReducerSchemaVersion,
                   throughSeq: SequenceNumber.make(11),
                   payload: encodeReducedStateCheckpoint(reduceCommittedEvents(prefix)),
                   updatedAtMs: 1,
@@ -329,7 +329,7 @@ describe("reduced-state", () => {
   });
 
   it("uses the current checkpoint schema version", () => {
-    assert.strictEqual(frameworkReducedStateReducerSchemaVersion, 9);
+    assert.strictEqual(frameworkReducedStateReducerSchemaVersion, 10);
   });
 
   it("folds and checkpoint-hydrates imported assistant context", () => {
